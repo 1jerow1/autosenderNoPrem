@@ -13,7 +13,8 @@ class SessionLockTests(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
-        for name in ("auto_senderNoPrem.py", "join_folder_link.py", "make_folder_link.py", "report_topics.py"):
+        for name in ("auto_senderNoPrem.py", "join_folder_link.py", "make_folder_link.py", "report_topics.py",
+                     "launch_all_clients.py"):
             shutil.copyfile(Path(__file__).with_name(name), self.root / name)
         (self.root / "local_defaults.json").write_text(
             '{"owner_id": 111, "report_chat_link": "https://t.me/+test-root-chat"}',
@@ -219,6 +220,42 @@ class SessionLockTests(unittest.TestCase):
 
             asyncio.run(run())
         """, client="client2")
+
+    def test_client_colors_match_between_launcher_and_worker_and_stay_out_of_files(self):
+        self.prepare_second_client()
+        self.run_case("""
+            import io
+            import logging
+            import os
+            import re
+            from contextlib import redirect_stderr, redirect_stdout
+            from pathlib import Path
+            from unittest.mock import Mock, patch
+
+            import launch_all_clients as launcher
+
+            startup = io.StringIO()
+            worker = io.StringIO()
+            fake_process = Mock()
+            fake_process.wait.return_value = 0
+            with patch.object(launcher, "supports_color", return_value=True, create=True):
+                with redirect_stdout(startup), patch.object(launcher.subprocess, "Popen", return_value=fake_process):
+                    assert launcher.main() == 0
+                with redirect_stderr(worker), patch.dict(os.environ, {"AUTOSENDER_CLIENT": "client2"}):
+                    import auto_senderNoPrem
+                    logging.info("test-only output")
+
+            sequence = chr(27)
+            pattern = re.escape(sequence) + r"\\[(\\d+)m\\[([^]]+)\\]" + re.escape(sequence) + r"\\[0m"
+            colors = {label: color for color, label in re.findall(pattern, startup.getvalue())}
+            assert colors.keys() == {"main", "client2"}, startup.getvalue()
+            assert colors["main"] != colors["client2"]
+            assert f"{sequence}[{colors['client2']}m[client2]{sequence}[0m" in worker.getvalue()
+
+            log = Path("clients/client2/log_forwarder.txt").read_text(encoding="utf-8")
+            assert "test-only output" in log and sequence not in log and "[client2]" not in log
+            assert launcher.format_client_label(Path.cwd(), "client2", io.StringIO()) == "[client2]"
+        """)
 
     def test_daily_group_order_keeps_positions_and_is_saved_per_account(self):
         self.run_case("""

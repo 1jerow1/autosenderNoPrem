@@ -4,6 +4,9 @@ import sys
 from pathlib import Path
 
 
+CLIENT_COLORS = (96, 93, 95, 92, 94, 91, 36, 33, 35, 32, 34, 31)
+
+
 def profiles(root):
     yield ""
     clients_dir = root / "clients"
@@ -11,6 +14,40 @@ def profiles(root):
         for directory in sorted(clients_dir.iterdir()):
             if (directory / "settings.json").is_file():
                 yield directory.name
+
+
+def supports_color(stream):
+    if not stream.isatty() or os.environ.get("NO_COLOR"):
+        return False
+    if os.name != "nt":
+        return True
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    except (OSError, ValueError):
+        return False
+    console = ctypes.windll.kernel32
+    mode = wintypes.DWORD()
+    processed_output = 0x0001
+    virtual_terminal_processing = 0x0004
+    return bool(
+        console.GetConsoleMode(handle, ctypes.byref(mode))
+        and console.SetConsoleMode(handle, mode.value | processed_output | virtual_terminal_processing)
+    )
+
+
+def format_client_label(root, profile, stream, label=None):
+    prefix = f"[{label or profile or 'main'}]"
+    if not supports_color(stream):
+        return prefix
+
+    index = next((i for i, name in enumerate(profiles(Path(root))) if name.lower() == profile.lower()), 0)
+    color = CLIENT_COLORS[index % len(CLIENT_COLORS)]
+    return f"\x1b[{color}m{prefix}\x1b[0m"
 
 
 def main():
@@ -21,14 +58,16 @@ def main():
         for profile in profiles(root):
             label = profile or "main"
             env = {**os.environ, "AUTOSENDER_CLIENT": profile, "AUTOSENDER_CONSOLE_LABEL": label}
-            print(f"[{label}] Запуск", flush=True)
+            prefix = format_client_label(root, profile, sys.stdout, label)
+            print(f"{prefix} Запуск", flush=True)
             try:
                 process = subprocess.Popen(
                     [sys.executable, str(root / "auto_senderNoPrem.py")],
                     cwd=root, env=env, stdin=subprocess.DEVNULL,
                 )
             except OSError as error:
-                print(f"[{label}] Ошибка запуска: {error}", file=sys.stderr, flush=True)
+                prefix = format_client_label(root, profile, sys.stderr, label)
+                print(f"{prefix} Ошибка запуска: {error}", file=sys.stderr, flush=True)
                 launch_failed = True
             else:
                 processes.append(process)

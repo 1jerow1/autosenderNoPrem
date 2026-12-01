@@ -31,6 +31,7 @@ from telethon.tl.functions.chatlists import CheckChatlistInviteRequest, JoinChat
 from telethon.tl.types.chatlists import ChatlistInviteAlready
 from telethon.tl.types import PeerChannel, PeerChat, PeerUser, MessageEntityBold, MessageEntityItalic
 
+from launch_all_clients import format_client_label
 from report_topics import ReportTopics
 # ------------------- Настройки -------------------
 # Аккаунты, прокси и текст рассылки больше не хранятся в коде — см.:
@@ -327,9 +328,10 @@ os.makedirs(BASE_DIR, exist_ok=True)
 LOG_KEEP_DAYS = 30
 LOG_FORMAT = "%(asctime)s | %(levelname)s | %(message)s"
 console_handler = logging.StreamHandler()
-console_label = os.environ.get("AUTOSENDER_CONSOLE_LABEL")
-if console_label:
-    console_handler.setFormatter(logging.Formatter(f"[{console_label}] {LOG_FORMAT}"))
+console_label = format_client_label(
+    PROJECT_DIR, CLIENT_NAME, console_handler.stream, os.environ.get("AUTOSENDER_CONSOLE_LABEL")
+)
+console_handler.setFormatter(logging.Formatter(f"{console_label} {LOG_FORMAT}"))
 logging.basicConfig(
     level=logging.INFO,
     format=LOG_FORMAT,
