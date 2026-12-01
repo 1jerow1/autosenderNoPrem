@@ -4,7 +4,6 @@ import random
 import os
 import re
 import json
-import hashlib
 import logging
 import logging.handlers
 import shutil
@@ -960,28 +959,23 @@ def get_assigned_groups_file(account):
     return os.path.join(get_account_state_dir(account), "assigned_groups.json")
 
 
-def get_account_groups(account, all_groups):
-    """
-    Каждому аккаунту назначается свой случайный поднабор групп, в которых
-    он сейчас состоит (all_groups — из get_joined_groups, живой список
-    диалогов) — новый на каждый календарный день, чтобы не только состав
-    отличался между аккаунтами, но и не повторялся изо дня в день у одного
-    и того же аккаунта. В рамках одного дня назначение стабильно между
-    перезапусками.
-    """
-    today = datetime.now().strftime("%Y-%m-%d")
-    current_hash = hashlib.sha256(",".join(sorted(all_groups)).encode("utf-8")).hexdigest()
+def get_account_groups(account, all_groups, order_day=None):
+    """Возвращает доступные группы в сохранённом порядке текущего дня."""
+    available = set(all_groups)
+    if not available:
+        return []
 
-    f = get_assigned_groups_file(account)
-    data = read_json_file(f, None)
-    if isinstance(data, dict) and data.get("groups_hash") == current_hash and data.get("date") == today:
-        return data.get("groups", [])
+    today = (order_day or datetime.now().date()).isoformat()
+    path = get_assigned_groups_file(account)
+    data = read_json_file(path, None)
+    if isinstance(data, dict) and data.get("date") == today:
+        saved = data.get("groups")
+        if isinstance(saved, list) and saved and all(isinstance(group, str) for group in saved):
+            return [group for group in saved if group in available]
 
-    count = max(1, round(len(all_groups) * GROUPS_SHARE_PER_ACCOUNT))
-    assigned = random.sample(all_groups, min(count, len(all_groups))) if all_groups else []
-
-    atomic_write_json(f, {"groups_hash": current_hash, "date": today, "groups": assigned})
-
+    count = max(1, round(len(available) * GROUPS_SHARE_PER_ACCOUNT))
+    assigned = random.sample(sorted(available), count)
+    atomic_write_json(path, {"date": today, "groups": assigned})
     return assigned
 
 
@@ -1355,7 +1349,7 @@ async def simulate_human_presence(client, group, account):
             pass
 
 
-async def _send_forward(client, group, account):
+async def _send_forward(client, group, account, order_day):
     text = load_message_text(account)
     if not text:
         raise NoMessageTextError(get_message_file_path(account))
@@ -1369,14 +1363,18 @@ async def _send_forward(client, group, account):
     async with client.action(group, "typing"):
         await asyncio.sleep(random.uniform(2.0, 6.0))
 
+    if datetime.now().date() != order_day:
+        return False
     await client.send_message(
         group, full_text, formatting_entities=build_random_formatting(full_text)
     )
+    return True
 
 
-async def safe_send(client, account, group):
+async def safe_send(client, account, group, order_day):
     try:
-        await _send_forward(client, group, account)
+        if not await _send_forward(client, group, account, order_day):
+            return "day_changed"
         log(account, "info", f"✅ отправлено: {group}")
 
         append_send_log(account, group)
@@ -2129,7 +2127,7 @@ def is_lurk_only_day(first_day):
 SKIP_GROUP_CHANCE = 0.12  # иногда просто пропустить группу в этом цикле, без причины
 
 
-async def _process_group(client, account, first_day, group, stats):
+async def _process_group(client, account, first_day, group, stats, order_day):
     """
     Отправка в одну группу со всеми «человеческими» паузами и учётом
     статистики. UnauthorizedError/AuthKeyError пробрасываются наверх —
@@ -2137,10 +2135,14 @@ async def _process_group(client, account, first_day, group, stats):
     """
     # Ночной отдых (вне in_allowed_time): решение «пора работать» принимаем,
     # как и раньше, раз в 10 минут, но все эти 10 минут следим за связью.
-    while not in_allowed_time():
+    while datetime.now().date() == order_day and not in_allowed_time():
         await rest_with_keepalive(client, account, 600)
+    if datetime.now().date() != order_day:
+        return
 
     await ensure_connected(client, account)
+    if datetime.now().date() != order_day:
+        return
 
     if FIRST_DAY_VIEW_ONLY and is_lurk_only_day(first_day):
         await simulate_human_presence(client, group, account)
@@ -2155,6 +2157,8 @@ async def _process_group(client, account, first_day, group, stats):
         return "skipped"
 
     await enforce_send_cap(client, account, first_day)
+    if datetime.now().date() != order_day:
+        return
 
     mode = effective_send_mode(first_day)
     # Таймаут — только вокруг самой сетевой отправки. Паузы ниже (между
@@ -2163,11 +2167,13 @@ async def _process_group(client, account, first_day, group, stats):
     # соединение прямо посреди законного ожидания и паузы перестают работать.
     try:
         result = await run_with_timeout(
-            client, account, safe_send(client, account, group), f"отправка в {group}"
+            client, account, safe_send(client, account, group, order_day=order_day), f"отправка в {group}"
         )
     except asyncio.TimeoutError:
         result = "error"
 
+    if result == "day_changed":
+        return
     if result == "success":
         bump_warmup_activity(account, "sends")
         if mode == "burst":
@@ -2535,16 +2541,11 @@ async def run_connected_account(account, client, stagger, connect_started):
         # ещё "отлёживаются" — не шлём в них, пока не пройдёт задержка.
         all_groups = filter_ready_groups(account, all_groups)
 
-        # Свой поднабор групп для отправки на СЕГОДНЯ (см. get_account_groups) —
-        # пересчитывается каждый цикл от актуального списка диалогов, чтобы
-        # смена календарного дня подхватывалась на лету, без перезапуска.
-        assigned_groups = set(get_account_groups(account, all_groups))
-        if assigned_groups != last_assigned_groups:
-            log(account, "info", f"🎯 Закреплено групп для отправки на сегодня: {len(assigned_groups)}")
-            last_assigned_groups = assigned_groups
-
-        valid_groups = [g for g in all_groups if g in assigned_groups]
-        random.shuffle(valid_groups)
+        order_day = datetime.now().date()
+        valid_groups = get_account_groups(account, all_groups, order_day)
+        if valid_groups != last_assigned_groups:
+            log(account, "info", f"🎯 Доступно групп из списка на сегодня: {len(valid_groups)}")
+            last_assigned_groups = valid_groups
 
         if not valid_groups:
             logging.error(f"{account['session_name']}: нет групп → пауза 10 мин")
@@ -2557,10 +2558,15 @@ async def run_connected_account(account, client, stagger, connect_started):
 
         for group in valid_groups:
             try:
-                await _process_group(client, account, first_day, group, stats)
+                await _process_group(client, account, first_day, group, stats, order_day)
             except (UnauthorizedError, AuthKeyError) as e:
                 await stop_account(client, account, e)
                 return
+            if datetime.now().date() != order_day:
+                break
+
+        if datetime.now().date() != order_day:
+            continue
 
         # Отчёты в личку владельцу убраны (см. send_evening_summary) — итоги
         # цикла просто уходят в общий лог-файл, а не отдельным сообщением.

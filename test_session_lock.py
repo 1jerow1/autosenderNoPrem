@@ -220,6 +220,113 @@ class SessionLockTests(unittest.TestCase):
             asyncio.run(run())
         """, client="client2")
 
+    def test_daily_group_order_keeps_positions_and_is_saved_per_account(self):
+        self.run_case("""
+            import json
+            from datetime import datetime
+            from pathlib import Path
+            from unittest.mock import patch
+
+            import auto_senderNoPrem as sender
+
+            class Clock(datetime):
+                current = datetime(2026, 12, 1, 9)
+
+                @classmethod
+                def now(cls):
+                    return cls.current
+
+            sender.datetime = Clock
+            account = {"session_name": "test"}
+            other = {"session_name": "other"}
+            groups = ["alpha", "beta", "charlie", "delta", "echo"]
+
+            with patch.object(sender.random, "sample", side_effect=[
+                ["delta", "beta", "alpha"], ["alpha", "echo", "charlie"]
+            ]):
+                assert sender.get_account_groups(account, groups) == ["delta", "beta", "alpha"]
+                assert sender.get_account_groups(other, groups) == ["alpha", "echo", "charlie"]
+
+            with patch.object(sender.random, "sample", side_effect=AssertionError("Reshuffled today")):
+                assert sender.get_account_groups(account, groups[::-1]) == ["delta", "beta", "alpha"]
+                assert sender.get_account_groups(account, ["alpha", "new", "delta"]) == ["delta", "alpha"]
+                assert sender.get_account_groups(account, []) == []
+
+            saved = json.loads(Path("accounts/test/assigned_groups.json").read_text(encoding="utf-8"))
+            assert saved["groups"] == ["delta", "beta", "alpha"]
+
+            Clock.current = datetime(2026, 12, 2, 9)
+            with patch.object(sender.random, "sample", return_value=["new", "echo"]):
+                assert sender.get_account_groups(account, ["echo", "delta", "new"]) == ["new", "echo"]
+        """)
+
+    def test_sender_honors_saved_order_and_reloads_after_midnight(self):
+        for scenario in ("same-day", "overnight"):
+            with self.subTest(scenario=scenario):
+                self.run_case("""
+                    import asyncio
+                    import hashlib
+                    import json
+                    import sys
+                    from datetime import datetime
+                    from pathlib import Path
+                    from unittest.mock import AsyncMock, patch
+
+                    import auto_senderNoPrem as sender
+
+                    overnight = sys.argv[1] == "overnight"
+                    groups = ["charlie", "bravo", "alpha"]
+                    account = sender.ACCOUNTS[0]
+                    order_path = Path(sender.get_assigned_groups_file(account))
+                    order_path.write_text(json.dumps({
+                        "date": "2026-12-01",
+                        "groups_hash": hashlib.sha256(b"alpha,bravo,charlie").hexdigest(),
+                        "groups": ["charlie", "alpha"],
+                    }), encoding="utf-8")
+
+                    class Clock(datetime):
+                        current = datetime(2026, 12, 1, 23, 59, 30) if overnight else datetime(2026, 12, 1, 9)
+
+                        @classmethod
+                        def now(cls):
+                            return cls.current
+
+                    class Client:
+                        def on(self, event):
+                            return lambda callback: callback
+
+                    class AttemptedSend(Exception):
+                        pass
+
+                    async def rest(client, account, seconds):
+                        if seconds == 600 and overnight:
+                            Clock.current = datetime(2026, 12, 2, 9)
+
+                    async def run():
+                        sender.datetime = Clock
+                        sender.ENABLE_SPAMBOT_CHECK = False
+                        sender.FIRST_DAY_VIEW_ONLY = False
+                        sender.SKIP_GROUP_CHANCE = 0
+                        sender.rest_with_keepalive = rest
+                        sender.bulk_join_via_folder_link = AsyncMock()
+                        sender.ensure_connected = AsyncMock()
+                        sender.enforce_send_cap = AsyncMock()
+                        sender.get_joined_groups = AsyncMock(return_value=groups)
+                        sender.filter_ready_groups = lambda account, groups: groups
+                        sender.safe_send = AsyncMock(side_effect=AttemptedSend)
+                        with patch.object(sender.random, "sample", return_value=["bravo", "alpha"]), \\
+                             patch.object(sender.random, "shuffle", side_effect=list.reverse):
+                            try:
+                                await sender.run_connected_account(account, Client(), 0, asyncio.get_running_loop().time())
+                            except AttemptedSend:
+                                pass
+                        first_group = "bravo" if overnight else "charlie"
+                        sender.safe_send.assert_awaited_once()
+                        assert sender.safe_send.await_args.args[-1] == first_group, sender.safe_send.await_args
+
+                    asyncio.run(run())
+                """, scenario)
+
     def test_all_entrypoints_respect_a_busy_session(self):
         self.run_case("""
             import asyncio
