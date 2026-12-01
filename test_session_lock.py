@@ -1,0 +1,372 @@
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+class SessionLockTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        for name in ("auto_senderNoPrem.py", "join_folder_link.py", "make_folder_link.py", "report_topics.py"):
+            shutil.copyfile(Path(__file__).with_name(name), self.root / name)
+        (self.root / "local_defaults.json").write_text(
+            '{"owner_id": 111, "report_chat_link": "https://t.me/+test-root-chat"}',
+            encoding="utf-8",
+        )
+        (self.root / "sessions").mkdir()
+        (self.root / "sessions" / "test.session").touch()
+
+    def run_case(self, source, *args, client=""):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", textwrap.dedent(source), *args],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "AUTOSENDER_CLIENT": client},
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_proxy_alerts_use_only_the_owner_bot_in_additional_profiles(self):
+        self.prepare_second_client()
+        self.run_case("""
+            import asyncio
+            import io
+            import json
+            from pathlib import Path
+            from unittest.mock import AsyncMock, Mock, patch
+            import auto_senderNoPrem as sender
+
+            async def check():
+                client = Mock(is_connected=Mock(return_value=True), send_message=AsyncMock())
+                with patch.dict(sender.os.environ, {"AUTOSENDER_PROXY_BOT_TOKEN": "123:test"}), \\
+                        patch.object(sender.urllib.request, "urlopen") as bot_api, \\
+                        patch.object(sender, "send_to_report_chat", new_callable=AsyncMock) as report, \\
+                        patch.dict(sender.CONNECTED_CLIENTS, {"test": client}):
+                    bot_api.side_effect = lambda *a, **k: io.StringIO('{"ok": true}')
+                    assert await sender.send_proxy_alert("Прокси закончился")
+                    request = bot_api.call_args.args[0]
+                    assert request.full_url == "https://api.telegram.org/bot123:test/sendMessage"
+                    assert request.get_method() == "POST"
+                    assert json.loads(request.data) == {
+                        "chat_id": sender.MAIN_OWNER_ID, "text": "Прокси закончился",
+                    }
+                    assert sender.MAIN_OWNER_ID != sender.OWNER_ID
+
+                    bot_api.side_effect = lambda *a, **k: io.StringIO('{"ok": false}')
+                    assert not await sender.send_proxy_alert("rejected")
+                    bot_api.side_effect = TimeoutError
+                    assert not await sender.send_proxy_alert("timeout")
+                    sender.os.environ.pop("AUTOSENDER_PROXY_BOT_TOKEN")
+                    bot_api.reset_mock()
+                    assert not await sender.send_proxy_alert("missing token")
+                    bot_api.assert_not_called()
+                    Path("proxy_bot_token.txt").write_text("123:local", encoding="utf-8-sig")
+                    bot_api.side_effect = lambda *a, **k: io.StringIO('{"ok": true}')
+                    assert await sender.send_proxy_alert("local token")
+                    assert "/bot123:local/" in bot_api.call_args.args[0].full_url
+                    report.assert_not_awaited()
+                    client.send_message.assert_not_awaited()
+
+            asyncio.run(check())
+        """, client="client2")
+
+    def prepare_second_client(self):
+        profile = self.root / "clients" / "client2"
+        for directory in (profile / "sessions", profile / "messages", profile / "autoreply",
+                          self.root / "messages", self.root / "autoreply"):
+            directory.mkdir(parents=True, exist_ok=True)
+        (profile / "sessions" / "test.session").touch()
+        (profile / "settings.json").write_text(
+            '{"owner_id": 222, "report_chat_link": "https://t.me/+second-client"}', encoding="utf-8",
+        )
+        for directory, text in ((self.root, "first"), (profile, "second")):
+            (directory / "messages" / "default.txt").write_text(text, encoding="utf-8")
+            (directory / "autoreply" / "default.txt").write_text(f"{text} reply", encoding="utf-8")
+        return profile
+
+    def test_clients_keep_messages_accounts_and_reports_separate_with_shared_groups(self):
+        profile = self.prepare_second_client()
+        (profile / "sessions" / "another.session").touch()
+        self.run_case("""
+            from pathlib import Path
+            import auto_senderNoPrem as sender
+
+            root = Path.cwd()
+            assert Path(sender.BASE_DIR) == root / 'clients' / 'client2'
+            assert [a['session_name'] for a in sender.ACCOUNTS] == ['another', 'test']
+            account = sender.ACCOUNTS[1]
+            assert sender.load_message_text(account) == 'second'
+            assert sender.load_autoreply_text(account) == 'second reply'
+            assert sender.OWNER_ID == 222
+            assert sender.REPORT_CHAT_LINK == 'https://t.me/+second-client'
+            assert Path(sender.REPORT_TOPICS.path).parent == Path(sender.BASE_DIR)
+            assert Path(sender.SEND_LOGS_DIR).parent == Path(sender.BASE_DIR)
+            assert Path(sender.GROUPS_FILE) == root / 'groups.txt'
+            assert Path(sender.FOLDER_GROUPS_FILE) == root / 'groups_joined.txt'
+            assert Path(sender.FOLDER_INVITE_LINK_FILE) == root / 'folder_invite_link.txt'
+            assert Path(sender.PROXIES_FILE) == root / 'proxies.txt'
+        """, client="client2")
+        self.run_case("""
+            from pathlib import Path
+            import auto_senderNoPrem as sender
+
+            assert Path(sender.BASE_DIR) == Path.cwd()
+            assert [a['session_name'] for a in sender.ACCOUNTS] == ['test']
+            assert sender.load_message_text(sender.ACCOUNTS[0]) == 'first'
+            assert sender.load_autoreply_text(sender.ACCOUNTS[0]) == 'first reply'
+        """)
+
+    def test_shared_proxy_limit_counts_both_clients_and_preserves_legacy_binding(self):
+        profile = self.prepare_second_client()
+        for name in ('new1', 'new2'):
+            (profile / "sessions" / f"{name}.session").touch()
+        (self.root / "proxies.txt").write_text("127.0.0.1:1080\n", encoding="utf-8")
+        (self.root / "proxy_bindings.json").write_text('{"test": "127.0.0.1:1080"}', encoding="utf-8")
+        self.run_case("""
+            import auto_senderNoPrem as sender
+            from make_folder_link import build_account
+
+            bindings = sender.load_proxy_bindings(sender.PROXY_BINDINGS_FILE)
+            assert bindings == {name: '127.0.0.1:1080' for name in ('test', 'client2/new1', 'client2/new2')}
+            assert build_account('new1')['proxy']['port'] == 1080
+            assert build_account('test')['proxy'] is None
+            sender.release_proxy_binding('test')
+            assert sender.load_proxy_bindings(sender.PROXY_BINDINGS_FILE)['test'] == '127.0.0.1:1080'
+            assert sender.get_used_proxies() == {'127.0.0.1:1080': ['new1', 'new2']}
+        """, client="client2")
+
+    def test_distinct_report_invites_for_same_telegram_chat_are_rejected(self):
+        self.prepare_second_client()
+        self.run_case("""
+            import asyncio
+            from unittest.mock import AsyncMock
+            from telethon.tl.types import PeerChannel
+            import auto_senderNoPrem as sender
+
+            async def check():
+                chat = PeerChannel(122)
+                client = AsyncMock()
+                client.get_entity.return_value = chat
+                try:
+                    await sender.get_report_chat(client)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('Clients share one Telegram report chat')
+                client.get_entity.side_effect = [chat, PeerChannel(133)]
+                assert await sender.get_report_chat(client) is chat
+
+            asyncio.run(check())
+        """, client="client2")
+
+    def test_profile_without_owner_routes_group_messages_only_from_its_report_chat(self):
+        profile = self.prepare_second_client()
+        (profile / "settings.json").write_text(
+            '{"report_chat_link": "https://t.me/+second-client"}', encoding="utf-8",
+        )
+        self.run_case("""
+            import asyncio
+            from types import SimpleNamespace
+            from unittest.mock import AsyncMock
+            import auto_senderNoPrem as sender
+
+            async def run():
+                assert sender.OWNER_ID is None
+                report_chat_id = -1000000000122
+                account = sender.ACCOUNTS[0]
+                received = []
+
+                def register_handler(builder):
+                    def register(handler):
+                        received.append(handler)
+                        return handler
+                    return register
+
+                async def verify_chat(client):
+                    sender.REPORT_CHAT_ID = report_chat_id
+
+                client = SimpleNamespace(on=register_handler)
+                sender.get_report_chat = AsyncMock(side_effect=verify_chat)
+                sender.REPORT_TOPICS = SimpleNamespace(
+                    knows_chat=lambda chat_id: chat_id == report_chat_id, reply=AsyncMock(),
+                )
+                message = SimpleNamespace(reply_to=SimpleNamespace(forum_topic=True))
+                chat_event = SimpleNamespace(
+                    is_private=False, is_group=True, sender_id=999, chat_id=report_chat_id,
+                    message=message,
+                )
+                other_event = SimpleNamespace(**{**vars(chat_event), 'chat_id': report_chat_id - 1})
+
+                async def during_startup(*args):
+                    await received[0](other_event)
+                    assert sender.get_report_chat.await_count == 0
+                    await received[0](chat_event)
+                    assert sender.get_report_chat.await_count == 1
+                    sender.REPORT_TOPICS.reply.assert_awaited_once_with(client, chat_event, sender.CONNECTED_CLIENTS)
+
+                sender.rest_with_keepalive = during_startup
+                sender.bulk_join_via_folder_link = AsyncMock()
+                sender.PENDING_REMOVAL.add(account['session_name'])
+                assert await sender.run_connected_account(account, client, 0, asyncio.get_running_loop().time())
+
+            asyncio.run(run())
+        """, client="client2")
+
+    def test_all_entrypoints_respect_a_busy_session(self):
+        self.run_case("""
+            import asyncio
+            import subprocess
+            import sys
+            from pathlib import Path
+            from unittest.mock import AsyncMock
+
+            import auto_senderNoPrem as sender
+            import join_folder_link as join
+            import make_folder_link as make
+
+            holder = subprocess.Popen(
+                [sys.executable, "-B", "-c",
+                 "import sys; import auto_senderNoPrem as sender; "
+                 "assert sender.acquire_single_instance_lock('sessions/test.session'); "
+                 "print('locked', flush=True); sys.stdin.readline()"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+
+            async def check():
+                started = asyncio.Event()
+
+                async def unavailable(account):
+                    assert sender.try_acquire_session_lock(account) is None
+                    started.set()
+                    raise sender.NoProxyError("offline")
+
+                sender.SESSION_LOCK_RETRY_DELAY = 0
+                connect = AsyncMock(side_effect=unavailable)
+                sender.connect_client = connect
+                account = sender.ACCOUNTS[0]
+                sys.argv = ["make_folder_link.py", "test"]
+                await make.main()
+                await join.join_with_account(account, [], 0, False)
+                worker = asyncio.create_task(sender.account_sender(account))
+                try:
+                    await asyncio.sleep(0)
+                    assert connect.await_count == 0, connect.await_count
+                    assert not worker.done()
+                    other = {"session_name": "other"}
+                    with sender.try_acquire_session_lock(other) as lock:
+                        assert not lock.closed
+                    holder.communicate(chr(10), timeout=5)
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    assert connect.await_count == 1
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+            try:
+                assert holder.stdout.readline().strip() == "locked"
+                asyncio.run(check())
+            finally:
+                if holder.poll() is None:
+                    holder.communicate(chr(10), timeout=5)
+            assert holder.returncode == 0
+            with sender.try_acquire_session_lock({"session_name": "test"}):
+                assert Path("sessions/test.session.lock").is_file()
+        """)
+
+    def test_sender_holds_lock_until_after_session_deletion(self):
+        for removal in ("unauthorized", "zero-sends"):
+            with self.subTest(removal=removal):
+                self.check_session_deletion(removal)
+
+    def check_session_deletion(self, removal):
+        (self.root / "sessions" / "test.session").touch()
+        self.run_case("""
+            import asyncio
+            import sys
+            from pathlib import Path
+            from unittest.mock import AsyncMock
+
+            import auto_senderNoPrem as sender
+
+            session = Path("sessions/test.session")
+            journal = Path("sessions/test.session-journal")
+            journal.touch()
+            account = sender.ACCOUNTS[0]
+            disconnects = []
+            authorized = sys.argv[1] == "zero-sends"
+
+            class Client:
+                async def is_user_authorized(self):
+                    return authorized
+
+                def on(self, event):
+                    return lambda callback: callback
+
+                async def disconnect(self):
+                    guard = "sessions/test.session"
+                    lock_available = sender.acquire_single_instance_lock(guard)
+                    if lock_available:
+                        sender._INSTANCE_LOCKS.pop(guard).close()
+                    disconnects.append(lock_available)
+                    session.touch()
+
+            sender.connect_with_retries = AsyncMock(return_value=Client())
+            if authorized:
+                sender.PENDING_REMOVAL.add(account["session_name"])
+                sender.rest_with_keepalive = AsyncMock()
+                sender.bulk_join_via_folder_link = AsyncMock()
+            asyncio.run(sender.account_sender(account))
+            assert not session.exists()
+            assert not journal.exists()
+            assert disconnects == [False], disconnects
+            lock = sender.try_acquire_session_lock(account)
+            assert lock is not None
+            lock.close()
+        """, removal)
+
+    def test_cancellation_does_not_release_lock_before_disconnect(self):
+        self.run_case("""
+            import asyncio
+            from unittest.mock import AsyncMock
+
+            import auto_senderNoPrem as sender
+            import join_folder_link as join
+
+            async def check():
+                account = sender.ACCOUNTS[0]
+                disconnecting = asyncio.Event()
+                finish = asyncio.Event()
+
+                class Client:
+                    async def disconnect(self):
+                        disconnecting.set()
+                        await finish.wait()
+
+                sender.connect_client = AsyncMock(return_value=Client())
+                worker = asyncio.create_task(join.join_with_account(account, [], 0, False))
+                try:
+                    await asyncio.wait_for(disconnecting.wait(), timeout=2)
+                    worker.cancel()
+                    await asyncio.sleep(0)
+                    assert not worker.done()
+                    assert sender.try_acquire_session_lock(account) is None
+                finally:
+                    finish.set()
+                    await asyncio.gather(worker, return_exceptions=True)
+                with sender.try_acquire_session_lock(account) as lock:
+                    assert not lock.closed
+
+            asyncio.run(check())
+        """)
+
+
+if __name__ == "__main__":
+    unittest.main()
