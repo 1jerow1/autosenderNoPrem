@@ -16,6 +16,29 @@ def profiles(root):
                 yield directory.name
 
 
+def disable_console_quick_edit():
+    """Keep synchronous console logging from blocking on mouse selection."""
+    if os.name != "nt":
+        return
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    enable_quick_edit_mode = 0x0040
+    enable_extended_flags = 0x0080
+    console = ctypes.windll.kernel32
+    mode = wintypes.DWORD()
+    try:
+        # The launcher may redirect stdin to a pipe. Open the console itself.
+        with open("CONIN$", "rb", buffering=0) as console_input:
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(console_input.fileno()))
+            if console.GetConsoleMode(handle, ctypes.byref(mode)):
+                console.SetConsoleMode(handle, (mode.value | enable_extended_flags) & ~enable_quick_edit_mode)
+    except OSError:
+        return  # No attached console.
+
+
 def supports_color(stream):
     if not stream.isatty() or os.environ.get("NO_COLOR"):
         return False
@@ -51,6 +74,7 @@ def format_client_label(root, profile, stream, label=None):
 
 
 def main():
+    disable_console_quick_edit()
     root = Path(__file__).resolve().parent
     processes = []
     launch_failed = False
