@@ -425,6 +425,45 @@ class SessionLockTests(unittest.TestCase):
                 assert Path("sessions/test.session.lock").is_file()
         """)
 
+    def test_folder_invite_checked_only_on_first_start_even_if_it_times_out(self):
+        self.run_case("""
+            import asyncio
+            from pathlib import Path
+            from unittest.mock import AsyncMock
+
+            import auto_senderNoPrem as sender
+
+            account = sender.ACCOUNTS[0]
+            Path(sender.FOLDER_INVITE_LINK_FILE).write_text(
+                "https://t.me/addlist/test", encoding="utf-8"
+            )
+            checks = []
+
+            class Client:
+                def on(self, event):
+                    return lambda callback: callback
+
+                async def __call__(self, request):
+                    assert isinstance(request, sender.CheckChatlistInviteRequest)
+                    checks.append(request.slug)
+                    raise asyncio.TimeoutError
+
+                async def disconnect(self):
+                    pass
+
+            async def start():
+                sender.rest_with_keepalive = AsyncMock()
+                sender.PENDING_REMOVAL.add(account["session_name"])
+                await sender.run_connected_account(
+                    account, Client(), 0, asyncio.get_running_loop().time()
+                )
+
+            asyncio.run(start())
+            assert checks == ["test"], checks
+            asyncio.run(start())
+            assert checks == ["test"], checks
+        """)
+
     def test_sender_holds_lock_until_after_session_deletion(self):
         for removal in ("unauthorized", "zero-sends"):
             with self.subTest(removal=removal):

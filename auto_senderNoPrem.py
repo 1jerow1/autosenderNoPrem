@@ -1583,6 +1583,8 @@ async def send_daily_report(account, client):
             if PROXY_TROUBLE_DAY.get(account["session_name"]) == datetime.now().date() or not client.is_connected():
                 log(account, "warning", "⚠ Проверку «0 отправок за день» пропускаем: сегодня были проблемы с прокси/связью")
                 continue
+            if not os.path.exists(get_first_day_file(account)):
+                continue
             if get_account_first_day(account) != datetime.now().date():
                 report_path = get_daily_report_path(account)
                 sent_today = 0
@@ -2478,21 +2480,22 @@ async def run_connected_account(account, client, stagger, connect_started):
         await stop_account(client, account, e)
         return
 
-    # Дата первого запуска этого аккаунта — в этот календарный день
-    # рассылка идёт в 2 раза медленнее, дальше — обычным темпом. Считаем
-    # после разбежки, как и раньше: первый день — это день начала рассылки.
+    # Сохраняем дату до запроса к Telegram, чтобы перезапуск после ошибки
+    # или остановки не приводил к повторной попытке вступления.
+    is_first_run = not os.path.exists(get_first_day_file(account))
     first_day = get_account_first_day(account)
 
-    try:
-        await run_with_timeout(
-            client, account, bulk_join_via_folder_link(client, account),
-            "массовое вступление по ссылке-папке",
-        )
-    except asyncio.TimeoutError:
-        pass
-    except (UnauthorizedError, AuthKeyError) as e:
-        await stop_account(client, account, e)
-        return
+    if is_first_run:
+        try:
+            await run_with_timeout(
+                client, account, bulk_join_via_folder_link(client, account),
+                "массовое вступление по ссылке-папке",
+            )
+        except asyncio.TimeoutError:
+            pass
+        except (UnauthorizedError, AuthKeyError) as e:
+            await stop_account(client, account, e)
+            return
 
     last_assigned_groups = None
 
