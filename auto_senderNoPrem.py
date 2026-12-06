@@ -140,7 +140,7 @@ MESSAGES_DIR = os.path.join(BASE_DIR, "messages")
 AUTOREPLY_DIR = os.path.join(BASE_DIR, "autoreply")
 SESSIONS_DIR = os.path.join(BASE_DIR, "sessions")
 ACCOUNTS_STATE_DIR = os.path.join(BASE_DIR, "accounts")  # accounts/<session_name>/ — состояние аккаунта
-ACCOUNTS_PER_PROXY = 3
+ACCOUNTS_PER_PROXY = 2  # Лимит только для новых привязок
 
 # Proxyline (https://panel.proxyline.net/) — ключ API из личного кабинета.
 # Раз в PROXY_EXPIRY_CHECK_INTERVAL секунд проверяем срок прокси, которые
@@ -557,13 +557,10 @@ def release_proxy_binding(session_name):
 
 def assign_proxies(session_names, proxy_lines, bindings_path, accounts_per_proxy=ACCOUNTS_PER_PROXY):
     """
-    Закрепляет прокси за сессией один раз и навсегда: уже назначенная пара
-    session -> proxy сохраняется в proxy_bindings.json и не меняется между
-    запусками, даже если поменять порядок строк в proxies.txt. Новая сессия
-    получает НАИМЕНЕЕ загруженный прокси (при равенстве — первый по порядку в
-    proxies.txt), но не больше accounts_per_proxy сессий на прокси — чтобы
-    аккаунты расходились по всем прокси, а не набивались по трое на первые,
-    пока остальные простаивают. Уже существующие пары не трогаются.
+    Сохраняет действующие пары сессия → прокси, даже если на прокси уже
+    больше аккаунтов, чем допускает текущий лимит. Новые привязки получают
+    наименее загруженный прокси с числом аккаунтов ниже accounts_per_proxy.
+    При равной загрузке используется первый прокси по порядку в proxies.txt.
     """
     bindings = load_proxy_bindings(bindings_path)
     proxy_set = set(proxy_lines)

@@ -127,21 +127,39 @@ class SessionLockTests(unittest.TestCase):
 
     def test_shared_proxy_limit_counts_both_clients_and_preserves_legacy_binding(self):
         profile = self.prepare_second_client()
-        for name in ('new1', 'new2'):
+        for directory in (self.root / "sessions", profile / "sessions"):
+            (directory / "legacy.session").touch()
+        for name in ("new1", "new2"):
             (profile / "sessions" / f"{name}.session").touch()
-        (self.root / "proxies.txt").write_text("127.0.0.1:1080\n", encoding="utf-8")
-        (self.root / "proxy_bindings.json").write_text('{"test": "127.0.0.1:1080"}', encoding="utf-8")
+
+        legacy_proxy = "127.0.0.1:1080"
+        available_proxy = "127.0.0.1:1081"
+        (self.root / "proxies.txt").write_text(f"{legacy_proxy}\n{available_proxy}\n", encoding="utf-8")
+        (self.root / "proxy_bindings.json").write_text(
+            '{"test": "127.0.0.1:1080", "legacy": "127.0.0.1:1080", "client2/legacy": "127.0.0.1:1080"}',
+            encoding="utf-8",
+        )
         self.run_case("""
             import auto_senderNoPrem as sender
+            from pathlib import Path
             from make_folder_link import build_account
 
             bindings = sender.load_proxy_bindings(sender.PROXY_BINDINGS_FILE)
-            assert bindings == {name: '127.0.0.1:1080' for name in ('test', 'client2/new1', 'client2/new2')}
-            assert build_account('new1')['proxy']['port'] == 1080
-            assert build_account('test')['proxy'] is None
-            sender.release_proxy_binding('test')
-            assert sender.load_proxy_bindings(sender.PROXY_BINDINGS_FILE)['test'] == '127.0.0.1:1080'
-            assert sender.get_used_proxies() == {'127.0.0.1:1080': ['new1', 'new2']}
+            legacy = dict.fromkeys(("test", "legacy", "client2/legacy"), "127.0.0.1:1080")
+            new = dict.fromkeys(("client2/new1", "client2/new2"), "127.0.0.1:1081")
+            assert bindings == legacy | new, bindings
+            assert build_account("new1")["proxy"]["port"] == 1081
+            assert build_account("test")["proxy"] is None
+            sender.release_proxy_binding("test")
+            assert sender.load_proxy_bindings(sender.PROXY_BINDINGS_FILE)["test"] == "127.0.0.1:1080"
+            assert sender.get_used_proxies() == {
+                "127.0.0.1:1080": ["legacy"],
+                "127.0.0.1:1081": ["new1", "new2"],
+            }
+
+            Path("sessions/legacy.session").unlink()
+            del legacy["legacy"]
+            assert sender.assign_shared_proxies(["legacy", "new1", "new2", "test"]) == legacy | new
         """, client="client2")
 
     def test_distinct_report_invites_for_same_telegram_chat_are_rejected(self):

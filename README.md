@@ -99,7 +99,7 @@ Remove-Item Env:AUTOSENDER_CLIENT
 | `report_topics.sqlite3` | Связь между темой в чате отчётов, собеседником и исходной сессией. |
 | `log_forwarder.txt`, `sessions_dead/` | Журнал процесса и каталог сессий, выведенных из работы. |
 
-В корне `proxies.txt` принимает по одному SOCKS5-прокси на строку в формате `host:port` или `host:port:username:password`. Скрипт хранит закрепления сессий в `proxy_bindings.json`. Для проверки срока действия можно передать `PROXYLINE_API_KEY` через окружение либо файл `proxyline_api_key.txt`. Для уведомлений через Telegram Bot API используется `AUTOSENDER_PROXY_BOT_TOKEN` либо локальный `proxy_bot_token.txt`.
+В корне `proxies.txt` принимает по одному SOCKS5-прокси на строку в формате `host:port` или `host:port:username:password`. Скрипт хранит закрепления сессий в `proxy_bindings.json`. Для новых привязок действует общий лимит в два аккаунта на прокси по всем профилям. Действующие привязки сохраняются, включая прокси с тремя аккаунтами. Для проверки срока действия можно передать `PROXYLINE_API_KEY` через окружение либо файл `proxyline_api_key.txt`. Для уведомлений через Telegram Bot API используется `AUTOSENDER_PROXY_BOT_TOKEN` либо локальный `proxy_bot_token.txt`.
 
 Сессии, рабочие файлы настроек, тексты, журналы и ключи остаются в локальной копии и исключаются из Git через `.gitignore`.
 
