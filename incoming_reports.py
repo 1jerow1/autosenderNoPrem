@@ -48,9 +48,9 @@ class IncomingReports:
                 or user_id in (self.account_id, 777000) or getattr(message.sender, "bot", False)):
             return False
         added = await self.query(
-            """INSERT OR IGNORE INTO report_queue (account_id, user_id, source_id, random_id)
-               VALUES (?, ?, ?, ?)""",
-            self.account_id, user_id, message.id, secrets.randbits(63) or 1,
+            """INSERT OR IGNORE INTO report_queue (account_id, user_id, source_id, random_id, queued_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            self.account_id, user_id, message.id, secrets.randbits(63) or 1, int(time()),
         )
         if added:
             if len(self.live) < 100:

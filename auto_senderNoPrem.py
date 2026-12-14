@@ -33,6 +33,7 @@ from telethon.tl.types import PeerChannel, PeerChat, PeerUser, MessageEntityBold
 
 from launch_all_clients import format_client_label
 from incoming_reports import IncomingReports
+from monitoring import ProfileMonitor
 from report_topics import ReportTopics
 # ------------------- Настройки -------------------
 # Аккаунты, прокси и текст рассылки больше не хранятся в коде — см.:
@@ -678,6 +679,7 @@ def forget_account(account):
     CONNECTED_CLIENTS.pop(name, None)
     ACCOUNTS[:] = [a for a in ACCOUNTS if a["session_name"] != name]
     STARTED_SESSIONS.discard(name)
+    MONITOR.forget(name)
 
 
 # Сессии, которые не отвечают на подключение (при том что их прокси работает),
@@ -1525,6 +1527,7 @@ async def send_evening_summary():
 
 
 REPORT_TOPICS = ReportTopics(os.path.join(BASE_DIR, "report_topics.sqlite3"), label=REPORT_LABEL)
+MONITOR = ProfileMonitor(REPORT_LABEL, REPORT_TOPICS, send_proxy_alert)
 
 
 async def send_daily_report(account, client):
@@ -1966,7 +1969,10 @@ NETWORK_TIMEOUT_SECONDS = 120
 
 async def run_with_timeout(client, account, coro, description, timeout=NETWORK_TIMEOUT_SECONDS):
     try:
-        return await asyncio.wait_for(coro, timeout=timeout)
+        result = await asyncio.wait_for(coro, timeout=timeout)
+        if result != "error":
+            MONITOR.heartbeat(account["session_name"])
+        return result
     except asyncio.TimeoutError:
         log(account, "warning", f"⏱ Таймаут ({timeout}с): {description} — обрываем соединение и пробуем заново")
         try:
@@ -2130,6 +2136,7 @@ async def _process_group(client, account, first_day, group, stats, order_day):
 
     if FIRST_DAY_VIEW_ONLY and is_lurk_only_day(first_day):
         await simulate_human_presence(client, group, account)
+        MONITOR.heartbeat(account["session_name"])
         log(account, "info", f"👀 Первый день аккаунта — только просмотр, без рекламы: {group}")
         await asyncio.sleep(random.uniform(5.0, 20.0))
         stats["lurk"] = stats.get("lurk", 0) + 1
@@ -2167,7 +2174,7 @@ async def _process_group(client, account, first_day, group, stats, order_day):
             pause *= get_warmup_multiplier(first_day)
         next_send_time = datetime.now() + timedelta(seconds=pause)
         logging.info(f"Следующее сообщение будет отправлено примерно в {next_send_time.strftime('%H:%M:%S')}")
-        await asyncio.sleep(pause)
+        await rest_with_keepalive(client, account, pause)
     else:
         await asyncio.sleep(10)
         logging.info(f"⏩ Ошибка ({result}) → сразу переходим к следующей группе")
@@ -2181,7 +2188,7 @@ async def _process_group(client, account, first_day, group, stats, order_day):
         logging.info(
             f"🕒 Человеческая пауза {human_pause:.1f}s, следующее сообщение ≈ {next_human_time.strftime('%H:%M:%S')}"
         )
-        await asyncio.sleep(human_pause)
+        await rest_with_keepalive(client, account, human_pause)
 
     return result
 
@@ -2283,6 +2290,7 @@ SESSION_RESCAN_INTERVAL = 300  # сек: как часто смотреть в s
 
 def start_account(account):
     STARTED_SESSIONS.add(account["session_name"])
+    MONITOR.heartbeat(account["session_name"])
     spawn(account_sender(account), f"аккаунт {account['session_name']}")
 
 
@@ -2380,6 +2388,7 @@ async def run_account(account):
         name = account["session_name"]
         logging.info(f"✅ Аккаунт {name} авторизован")
         CONNECTED_CLIENTS[name] = client
+        MONITOR.heartbeat(name)
         daily_report = spawn(send_daily_report(account, client), f"ежедневные проверки {name}")
         remove_session = await run_connected_account(account, client, stagger, connect_started)
     finally:
@@ -2398,6 +2407,7 @@ async def run_account(account):
 async def run_connected_account(account, client, stagger, connect_started):
     """Ведёт аккаунт до остановки. True запрашивает удаление после отключения."""
     replied_users = set()
+    reply_locks = {}
     inbox = IncomingReports(client, account["session_name"], REPORT_TOPICS, get_report_chat, REPORT_LABEL)
 
     @client.on(events.NewMessage(incoming=True))
@@ -2419,13 +2429,15 @@ async def run_connected_account(account, client, stagger, connect_started):
             # --- Обычный авто-ответ ---
             reply_text = load_autoreply_text(account)
             if reply_text and sender.id not in replied_users:
-                await asyncio.sleep(random.uniform(2.0, 6.0))
-                # Помечаем "ответили" только ПОСЛЕ успешной отправки — иначе
-                # при сбое/таймауте человек остаётся без ответа навсегда,
-                # хотя формально должен был его получить.
-                await asyncio.wait_for(client.send_message(event.chat_id, reply_text), NETWORK_TIMEOUT_SECONDS)
-                replied_users.add(sender.id)
-                log(account, "info", f"🤖 Авто-ответ пользователю {event.chat_id}")
+                # События одного диалога могут прийти одновременно. При ошибке
+                # первого ответа следующее событие получает возможность повторить.
+                async with reply_locks.setdefault(sender.id, asyncio.Lock()):
+                    if sender.id in replied_users:
+                        return
+                    await asyncio.sleep(random.uniform(2.0, 6.0))
+                    await asyncio.wait_for(client.send_message(event.chat_id, reply_text), NETWORK_TIMEOUT_SECONDS)
+                    replied_users.add(sender.id)
+                    log(account, "info", f"🤖 Авто-ответ пользователю {event.chat_id}")
 
         except asyncio.TimeoutError:
             log(account, "warning", "⏱ Таймаут в авто-ответчике — пропускаем это сообщение")
@@ -2610,6 +2622,7 @@ async def main():
     if not acquire_single_instance_lock("auto_senderNoPrem"):
         logging.error("auto_senderNoPrem.py уже запущен — второй экземпляр не стартуем")
         return
+    spawn(MONITOR.run(CONNECTED_CLIENTS), "мониторинг аккаунтов и входящих")
     if not ACCOUNTS:
         logging.warning(f"В {SESSIONS_DIR} пока нет ни одного .session — ждём, новые файлы подхватятся сами")
     for acc in list(ACCOUNTS):

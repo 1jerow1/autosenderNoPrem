@@ -14,7 +14,7 @@ class SessionLockTests(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
         for name in ("auto_senderNoPrem.py", "join_folder_link.py", "make_folder_link.py", "report_topics.py",
-                     "launch_all_clients.py", "incoming_reports.py"):
+                     "launch_all_clients.py", "incoming_reports.py", "monitoring.py"):
             shutil.copyfile(Path(__file__).with_name(name), self.root / name)
         (self.root / "local_defaults.json").write_text(
             '{"owner_id": 111, "report_chat_link": "https://t.me/+test-root-chat"}',
@@ -552,6 +552,42 @@ class SessionLockTests(unittest.TestCase):
             assert lock is not None
             lock.close()
         """, removal)
+
+    def test_concurrent_messages_share_one_reply_and_retry_failed_reply(self):
+        self.run_case("""
+            import asyncio
+            from types import SimpleNamespace
+            from unittest.mock import AsyncMock, MagicMock, Mock
+            import auto_senderNoPrem as sender
+
+            async def check():
+                callbacks = []
+                inbox = MagicMock(account_id=111, record=AsyncMock())
+                sender.IncomingReports = Mock(return_value=inbox)
+                sender.load_autoreply_text = lambda account: "reply"
+                sender.random.uniform = lambda *args: 0
+                client = SimpleNamespace(on=lambda event: callbacks.append, send_message=AsyncMock())
+
+                async def receive(user, number):
+                    event = SimpleNamespace(is_private=True, chat_id=user, message=number,
+                                            get_sender=AsyncMock(return_value=SimpleNamespace(bot=False, id=user)))
+                    await callbacks[0](event)
+
+                async def exercise(*args):
+                    await asyncio.gather(receive(41, 1), receive(41, 2), receive(42, 3))
+                    await receive(41, 4)
+                    assert sorted(c.args[0] for c in client.send_message.await_args_list) == [41, 42]
+                    client.send_message.reset_mock()
+                    client.send_message.side_effect = [ConnectionError(), None]
+                    await asyncio.gather(receive(43, 5), receive(43, 6), receive(43, 7))
+                    assert client.send_message.await_count == 2
+                    assert sorted(c.args[0] for c in inbox.record.await_args_list) == list(range(1, 8))
+
+                sender.run_sending_cycles = exercise
+                await sender.run_connected_account(sender.ACCOUNTS[0], client, 0, 0)
+
+            asyncio.run(check())
+        """)
 
     def test_cancellation_does_not_release_lock_before_disconnect(self):
         self.run_case("""

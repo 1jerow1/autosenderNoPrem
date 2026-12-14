@@ -17,6 +17,7 @@ class ReportTopics:
         self.timeout = timeout
         self.topic_lock = asyncio.Lock()
         self.queue_lock = asyncio.Lock()
+        self._queue_ready = False
         self.known_chat_ids = None
         # Обновление форума может прийти раньше ответа Telegram на отправку.
         self.service_senders = set()
@@ -41,7 +42,8 @@ class ReportTopics:
                 CREATE TABLE IF NOT EXISTS report_queue (
                     account_id INTEGER NOT NULL, user_id INTEGER NOT NULL, source_id INTEGER NOT NULL,
                     random_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-                    retry_at INTEGER DEFAULT 0,
+                    retry_at INTEGER DEFAULT 0, queued_at INTEGER NOT NULL,
+                    alerted INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (account_id, user_id, source_id)
                 );
                 CREATE INDEX IF NOT EXISTS report_due ON report_queue(account_id, retry_at);
@@ -49,7 +51,31 @@ class ReportTopics:
                     account_id INTEGER PRIMARY KEY, since INTEGER NOT NULL
                 );
             """)
+            if not self._queue_ready:
+                # Очередь прежней версии не хранила время поступления. Даём старым
+                # записям пять минут на доставку с момента обновления базы.
+                db.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in db.execute("PRAGMA table_info(report_queue)")}
+                if "queued_at" not in columns:
+                    db.execute("ALTER TABLE report_queue ADD COLUMN queued_at INTEGER")
+                    db.execute("UPDATE report_queue SET queued_at = strftime('%s', 'now') WHERE retry_at IS NOT NULL")
+                if "alerted" not in columns:
+                    db.execute("ALTER TABLE report_queue ADD COLUMN alerted INTEGER NOT NULL DEFAULT 0")
+                db.commit()
+                self._queue_ready = True
             yield db
+
+    def overdue_reports(self, cutoff):
+        with self.store() as db:
+            return db.execute(
+                """SELECT rowid, account_id, queued_at FROM report_queue
+                   WHERE retry_at IS NOT NULL AND queued_at < ? AND alerted = 0""", (cutoff,),
+            ).fetchall()
+
+    def mark_alerted(self, rows):
+        with self.store() as db:
+            db.executemany("UPDATE report_queue SET alerted = 1 WHERE rowid = ?",
+                           ((row[0],) for row in rows))
 
     def knows_chat(self, chat_id):
         if self.known_chat_ids is None:
