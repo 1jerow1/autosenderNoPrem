@@ -32,6 +32,7 @@ from telethon.tl.types.chatlists import ChatlistInviteAlready
 from telethon.tl.types import PeerChannel, PeerChat, PeerUser, MessageEntityBold, MessageEntityItalic
 
 from launch_all_clients import format_client_label
+from incoming_reports import IncomingReports
 from report_topics import ReportTopics
 # ------------------- Настройки -------------------
 # Аккаунты, прокси и текст рассылки больше не хранятся в коде — см.:
@@ -825,6 +826,7 @@ DEFAULT_REPORT_CHAT_LINK = REPORT_CHAT_LINK
 if CLIENT_NAME:
     REPORT_CHAT_LINK = CLIENT_REPORT_LINK
 REPORT_CHAT_ID = None
+REPORT_LABEL = f"[{CLIENT_NAME or 'main'}]"
 
 
 def get_daily_report_path(account):
@@ -1475,13 +1477,13 @@ async def get_report_chat(client):
     if REPORT_CHAT_ID != chat_id:
         for link in other_report_links():
             if link == REPORT_CHAT_LINK:
-                raise ValueError("У двух клиентов указан один чат отчётов")
+                continue
             try:
                 other_chat = await client.get_entity(link)
             except (ValueError, InviteHashExpiredError, InviteHashInvalidError):
                 continue
             if utils.get_peer_id(other_chat) == chat_id:
-                raise ValueError("У двух клиентов указан один чат отчётов")
+                raise ValueError("Разные ссылки ведут в один чат отчётов. Для общей группы укажите одинаковую ссылку.")
         REPORT_CHAT_ID = chat_id
     return chat
 
@@ -1500,7 +1502,7 @@ async def send_evening_summary():
     # что только что помечены на удаление за 0 сообщений.
     alive = sum(1 for a in ACCOUNTS if a["session_name"] not in PENDING_REMOVAL)
     text = (
-        f"📊 Итоги за {datetime.now().strftime('%Y-%m-%d')}\n"
+        f"{REPORT_LABEL} 📊 Итоги за {datetime.now().strftime('%Y-%m-%d')}\n"
         f"✅ Отправлено сообщений: {total_sent}\n"
         f"👤 Рабочих аккаунтов: {working_accounts}/{alive}"
     )
@@ -1522,26 +1524,7 @@ async def send_evening_summary():
     return False
 
 
-REPORT_TOPICS = ReportTopics(os.path.join(BASE_DIR, "report_topics.sqlite3"))
-
-
-async def forward_incoming_to_report_chat(client, account, event, sender):
-    """Показывает личные сообщения в чате отчётов."""
-    try:
-        chat = await get_report_chat(client)
-        if getattr(chat, "forum", False):
-            await REPORT_TOPICS.publish(client, chat, account["session_name"], event, sender)
-            return
-
-        sender_name = f"@{sender.username}" if sender.username else (getattr(sender, "first_name", None) or str(sender.id))
-        text = (
-            f"📩 Входящее на {account['session_name']}\n"
-            f"От: {sender_name} (id={sender.id})\n\n"
-            f"{event.raw_text}"
-        )
-        await client.send_message(chat, text, parse_mode=None)
-    except Exception as e:
-        log(account, "warning", f"⚠ Не удалось продублировать входящее в чат отчётов: {e}")
+REPORT_TOPICS = ReportTopics(os.path.join(BASE_DIR, "report_topics.sqlite3"), label=REPORT_LABEL)
 
 
 async def send_daily_report(account, client):
@@ -1689,7 +1672,7 @@ async def send_to_report_chat(text):
             continue
         try:
             chat = await get_report_chat(client)
-            await client.send_message(chat, text)
+            await client.send_message(chat, f"{REPORT_LABEL} {text}")
             return True
         except Exception as e:
             logging.warning(f"[{session_name}] ⚠ Не удалось написать в чат отчётов: {e!r} — пробуем другой аккаунт")
@@ -2415,6 +2398,7 @@ async def run_account(account):
 async def run_connected_account(account, client, stagger, connect_started):
     """Ведёт аккаунт до остановки. True запрашивает удаление после отключения."""
     replied_users = set()
+    inbox = IncomingReports(client, account["session_name"], REPORT_TOPICS, get_report_chat, REPORT_LABEL)
 
     @client.on(events.NewMessage(incoming=True))
     async def auto_reply(event):
@@ -2427,22 +2411,10 @@ async def run_connected_account(account, client, stagger, connect_started):
                         await REPORT_TOPICS.reply(client, event, CONNECTED_CLIENTS)
                 return
 
-            sender = await run_with_timeout(
-                client, account, event.get_sender(), "получение отправителя"
-            )
-            if sender is None:
+            await inbox.record(event.message)
+            sender = await asyncio.wait_for(event.get_sender(), NETWORK_TIMEOUT_SECONDS)
+            if sender is None or sender.bot or sender.id in (inbox.account_id, 777000):
                 return
-
-            if sender.bot:
-                return
-
-            try:
-                await run_with_timeout(
-                    client, account, forward_incoming_to_report_chat(client, account, event, sender),
-                    "дублирование входящего в чат отчётов",
-                )
-            except asyncio.TimeoutError:
-                pass
 
             # --- Обычный авто-ответ ---
             reply_text = load_autoreply_text(account)
@@ -2451,9 +2423,7 @@ async def run_connected_account(account, client, stagger, connect_started):
                 # Помечаем "ответили" только ПОСЛЕ успешной отправки — иначе
                 # при сбое/таймауте человек остаётся без ответа навсегда,
                 # хотя формально должен был его получить.
-                await run_with_timeout(
-                    client, account, client.send_message(event.chat_id, reply_text), "авто-ответ"
-                )
+                await asyncio.wait_for(client.send_message(event.chat_id, reply_text), NETWORK_TIMEOUT_SECONDS)
                 replied_users.add(sender.id)
                 log(account, "info", f"🤖 Авто-ответ пользователю {event.chat_id}")
 
@@ -2462,6 +2432,11 @@ async def run_connected_account(account, client, stagger, connect_started):
         except Exception as e:
             log(account, "error", f"Ошибка авто-ответчика: {e}")
 
+    async with inbox:
+        return await run_sending_cycles(account, client, stagger, connect_started)
+
+
+async def run_sending_cycles(account, client, stagger, connect_started):
     # Разбежка старта: до своей очереди аккаунт уже на связи (автоответчик
     # выше работает), просто не рассылает. Ждём с проверкой связи.
     # Время подключения (например, пока ждали прокси) вычитаем, а сохранённое

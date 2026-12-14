@@ -11,10 +11,12 @@ from telethon.tl import functions, types
 class ReportTopics:
     """Связывает темы чата отчётов с личными переписками Telegram."""
 
-    def __init__(self, path, timeout=60):
+    def __init__(self, path, timeout=60, label=""):
         self.path = path
+        self.label = label
         self.timeout = timeout
         self.topic_lock = asyncio.Lock()
+        self.queue_lock = asyncio.Lock()
         self.known_chat_ids = None
         # Обновление форума может прийти раньше ответа Telegram на отправку.
         self.service_senders = set()
@@ -35,6 +37,16 @@ class ReportTopics:
                 CREATE TABLE IF NOT EXISTS handled (
                     chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
                     PRIMARY KEY (chat_id, message_id)
+                );
+                CREATE TABLE IF NOT EXISTS report_queue (
+                    account_id INTEGER NOT NULL, user_id INTEGER NOT NULL, source_id INTEGER NOT NULL,
+                    random_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    retry_at INTEGER DEFAULT 0,
+                    PRIMARY KEY (account_id, user_id, source_id)
+                );
+                CREATE INDEX IF NOT EXISTS report_due ON report_queue(account_id, retry_at);
+                CREATE TABLE IF NOT EXISTS report_sync (
+                    account_id INTEGER PRIMARY KEY, since INTEGER NOT NULL
                 );
             """)
             yield db
@@ -62,7 +74,8 @@ class ReportTopics:
             else:
                 name = " ".join(part for part in (sender.first_name, sender.last_name) if part)
             suffix = f" ({sender.id})"
-            title = " ".join(name.split())[:128 - len(suffix)] or "Собеседник"
+            name = " ".join(name.split()) or "Собеседник"
+            title = f"{self.label} {name}".strip()[:128 - len(suffix)]
             request = functions.messages.CreateForumTopicRequest(peer=peer, title=title + suffix)
             result = await client(request)
             topic_id = self.sent_message_id(result, request.random_id, topic_created=True)
@@ -86,7 +99,7 @@ class ReportTopics:
                     return update.message.id
         raise RuntimeError("Telegram не вернул ID сообщения в теме")
 
-    async def publish(self, client, chat, session_name, event, sender):
+    async def publish(self, client, chat, session_name, event, sender, *, random_id=None):
         chat_id = utils.get_peer_id(types.PeerChannel(chat.id))
         peer = await client.get_input_entity(chat)
         source_peer = await event.get_input_chat()
@@ -95,6 +108,7 @@ class ReportTopics:
         topic_id = await self.topic_for(client, chat_id, peer, sender)
         request = functions.messages.ForwardMessagesRequest(
             from_peer=source_peer, id=[event.id], to_peer=peer, top_msg_id=topic_id,
+            random_id=[random_id] if random_id is not None else None,
         )
         result = await client(request)
         forwarded_id = self.sent_message_id(result, request.random_id[0])
@@ -103,6 +117,13 @@ class ReportTopics:
                 "INSERT OR IGNORE INTO incoming VALUES (?, ?, ?, ?, ?)",
                 (chat_id, topic_id, forwarded_id, session_name, account_id),
             )
+            if random_id is not None:
+                # Маршрут ответа и подтверждение доставки сохраняются одной транзакцией.
+                db.execute(
+                    """UPDATE report_queue SET retry_at = NULL
+                       WHERE account_id = ? AND user_id = ? AND source_id = ? AND random_id = ?""",
+                    (account_id, sender.id, event.id, random_id),
+                )
 
     def claim_reply(self, chat_id, topic_id, quote_id, message_id):
         with self.store() as db:

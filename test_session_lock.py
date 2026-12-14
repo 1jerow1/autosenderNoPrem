@@ -14,7 +14,7 @@ class SessionLockTests(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
         for name in ("auto_senderNoPrem.py", "join_folder_link.py", "make_folder_link.py", "report_topics.py",
-                     "launch_all_clients.py"):
+                     "launch_all_clients.py", "incoming_reports.py"):
             shutil.copyfile(Path(__file__).with_name(name), self.root / name)
         (self.root / "local_defaults.json").write_text(
             '{"owner_id": 111, "report_chat_link": "https://t.me/+test-root-chat"}',
@@ -161,6 +161,26 @@ class SessionLockTests(unittest.TestCase):
             del legacy["legacy"]
             assert sender.assign_shared_proxies(["legacy", "new1", "new2", "test"]) == legacy | new
         """, client="client2")
+
+    def test_profiles_can_share_report_invite(self):
+        profile = self.prepare_second_client()
+        shutil.copyfile(self.root / "local_defaults.json", profile / "settings.json")
+        for name in ("", "client2"):
+            self.run_case("""
+                import asyncio
+                from unittest.mock import AsyncMock, Mock
+                from telethon.tl.types import PeerChannel
+                import auto_senderNoPrem as sender
+
+                client = AsyncMock()
+                client.is_connected = Mock(return_value=True)
+                chat = PeerChannel(122)
+                client.get_entity.return_value = chat
+                sender.CONNECTED_CLIENTS = {"test": client}
+                assert asyncio.run(sender.send_to_report_chat("test"))
+                client.get_entity.assert_awaited_once_with(sender.REPORT_CHAT_LINK)
+                client.send_message.assert_awaited_once_with(chat, f"[{sender.CLIENT_NAME or 'main'}] test")
+            """, client=name)
 
     def test_distinct_report_invites_for_same_telegram_chat_are_rejected(self):
         self.prepare_second_client()
