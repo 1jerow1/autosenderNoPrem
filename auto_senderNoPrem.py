@@ -35,6 +35,7 @@ from launch_all_clients import format_client_label
 from incoming_reports import IncomingReports
 from monitoring import ProfileMonitor
 from report_topics import ReportTopics
+from sender_watchdog import send_owner_message, start_watchdog
 # ------------------- Настройки -------------------
 # Аккаунты, прокси и текст рассылки больше не хранятся в коде — см.:
 #   sessions/*.session — просто кладём готовый .session файл в папку sessions/,
@@ -714,28 +715,7 @@ def quarantine_session(account, reason):
 
 
 def send_proxy_bot_message(text):
-    token = os.environ.get("AUTOSENDER_PROXY_BOT_TOKEN", "").strip()
-    if not token:
-        try:
-            with open(PROXY_BOT_TOKEN_FILE, encoding="utf-8-sig") as file:
-                token = file.read().strip()
-        except FileNotFoundError:
-            pass
-    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
-        logging.error("Токен бота для уведомлений о прокси отсутствует или некорректен")
-        return False
-
-    request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=json.dumps({"chat_id": MAIN_OWNER_ID, "text": text}, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        result = json.load(response)
-    if isinstance(result, dict) and result.get("ok") is True:
-        return True
-    logging.error("Telegram Bot API не подтвердил отправку уведомления о прокси")
-    return False
+    return send_owner_message(text, MAIN_OWNER_ID, PROXY_BOT_TOKEN_FILE)
 
 
 async def send_proxy_alert(text):
@@ -2622,6 +2602,11 @@ async def main():
     if not acquire_single_instance_lock("auto_senderNoPrem"):
         logging.error("auto_senderNoPrem.py уже запущен — второй экземпляр не стартуем")
         return
+    if __name__ == "__main__":
+        try:
+            start_watchdog()
+        except OSError as exc:
+            logging.error("Не удалось запустить наблюдатель за остановкой (%s)", type(exc).__name__)
     spawn(MONITOR.run(CONNECTED_CLIENTS), "мониторинг аккаунтов и входящих")
     if not ACCOUNTS:
         logging.warning(f"В {SESSIONS_DIR} пока нет ни одного .session — ждём, новые файлы подхватятся сами")

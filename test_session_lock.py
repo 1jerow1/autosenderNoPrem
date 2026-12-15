@@ -14,7 +14,7 @@ class SessionLockTests(unittest.TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
         for name in ("auto_senderNoPrem.py", "join_folder_link.py", "make_folder_link.py", "report_topics.py",
-                     "launch_all_clients.py", "incoming_reports.py", "monitoring.py"):
+                     "launch_all_clients.py", "incoming_reports.py", "monitoring.py", "sender_watchdog.py"):
             shutil.copyfile(Path(__file__).with_name(name), self.root / name)
         (self.root / "local_defaults.json").write_text(
             '{"owner_id": 111, "report_chat_link": "https://t.me/+test-root-chat"}',
