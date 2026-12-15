@@ -8,6 +8,7 @@ import logging
 import logging.handlers
 import shutil
 import socks
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,7 +36,7 @@ from launch_all_clients import format_client_label
 from incoming_reports import IncomingReports
 from monitoring import ProfileMonitor
 from report_topics import ReportTopics
-from sender_watchdog import send_owner_message, start_watchdog
+from sender_watchdog import enable_restart, send_owner_message, start_watchdog
 # ------------------- Настройки -------------------
 # Аккаунты, прокси и текст рассылки больше не хранятся в коде — см.:
 #   sessions/*.session — просто кладём готовый .session файл в папку sessions/,
@@ -2598,21 +2599,55 @@ def acquire_single_instance_lock(name):
 ACCOUNTS = build_accounts()
 
 
+def watch_launcher_exit():
+    """Запрашивает завершение процесса после закрытия канала родителем."""
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    launcher_exited = asyncio.Event()
+
+    def request_shutdown():
+        launcher_exited.set()
+        main_task.cancel()
+
+    def wait_for_pipe():
+        try:
+            os.read(0, 1)
+        except OSError as e:
+            logging.warning(f"Не удалось прочитать канал запускающего скрипта: {e}")
+        try:
+            loop.call_soon_threadsafe(request_shutdown)
+        except RuntimeError:
+            pass  # Цикл уже закрыт.
+
+    # Чтение из канала блокируется до выхода родителя и не должно задерживать выход ребёнка.
+    threading.Thread(target=wait_for_pipe, daemon=True).start()
+    return launcher_exited
+
+
 async def main():
     if not acquire_single_instance_lock("auto_senderNoPrem"):
         logging.error("auto_senderNoPrem.py уже запущен — второй экземпляр не стартуем")
         return
     if __name__ == "__main__":
         try:
-            start_watchdog()
+            enable_restart(BASE_DIR)
+            start_watchdog(CLIENT_NAME)
         except OSError as exc:
             logging.error("Не удалось запустить наблюдатель за остановкой (%s)", type(exc).__name__)
     spawn(MONITOR.run(CONNECTED_CLIENTS), "мониторинг аккаунтов и входящих")
     if not ACCOUNTS:
         logging.warning(f"В {SESSIONS_DIR} пока нет ни одного .session — ждём, новые файлы подхватятся сами")
+    launcher_exited = None
+    if os.environ.get("AUTOSENDER_WATCH_LAUNCHER") == "1":
+        launcher_exited = watch_launcher_exit()
     for acc in list(ACCOUNTS):
         start_account(acc)
-    await asyncio.gather(proxy_expiry_watcher(), evening_summary_watcher(), session_watcher())
+    try:
+        await asyncio.gather(proxy_expiry_watcher(), evening_summary_watcher(), session_watcher())
+    except asyncio.CancelledError:
+        if launcher_exited is None or not launcher_exited.is_set():
+            raise
+        logging.info("Запускающий скрипт завершился — закрываем сессии")
 
 
 if __name__ == "__main__":

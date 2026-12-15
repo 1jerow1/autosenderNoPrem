@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -52,18 +53,28 @@ def format_client_label(root, profile, stream, label=None):
 
 def main():
     root = Path(__file__).resolve().parent
+    selection = os.environ.pop("AUTOSENDER_RESTART_PROFILES", None)
+    requested = set(json.loads(selection)) if selection is not None else None
     processes = []
+    started = {}
     launch_failed = False
     try:
         for profile in profiles(root):
+            if requested is not None and profile not in requested:
+                continue
             label = profile or "main"
-            env = {**os.environ, "AUTOSENDER_CLIENT": profile, "AUTOSENDER_CONSOLE_LABEL": label}
+            env = {
+                **os.environ,
+                "AUTOSENDER_CLIENT": profile,
+                "AUTOSENDER_CONSOLE_LABEL": label,
+                "AUTOSENDER_WATCH_LAUNCHER": "1",
+            }
             prefix = format_client_label(root, profile, sys.stdout, label)
             print(f"{prefix} Запуск", flush=True)
             try:
                 process = subprocess.Popen(
                     [sys.executable, str(root / "auto_senderNoPrem.py")],
-                    cwd=root, env=env, stdin=subprocess.DEVNULL,
+                    cwd=root, env=env, stdin=subprocess.PIPE,
                 )
             except OSError as error:
                 prefix = format_client_label(root, profile, sys.stderr, label)
@@ -71,14 +82,28 @@ def main():
                 launch_failed = True
             else:
                 processes.append(process)
+                started[profile] = process.pid
 
         exit_codes = [process.wait() for process in processes]
         return int(launch_failed or any(exit_codes))
     except KeyboardInterrupt:
-        # Все процессы получают Ctrl+C от общей консоли. Ждём закрытия сессий.
+        # При закрытии канала дочерний процесс может выйти раньше обработки Ctrl+C.
+        from sender_watchdog import RESTART_FLAG
+        for profile, pid in started.items():
+            directory = root / "clients" / profile if profile else root
+            flag = directory / RESTART_FLAG
+            try:
+                if flag.read_text(encoding="ascii") == str(pid):
+                    flag.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+        return 130
+    finally:
+        # Закрываем все каналы до ожидания, чтобы дети завершались параллельно.
+        for process in processes:
+            process.stdin.close()
         for process in processes:
             process.wait()
-        return 130
 
 
 if __name__ == "__main__":

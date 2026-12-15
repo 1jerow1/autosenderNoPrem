@@ -23,7 +23,7 @@ class SessionLockTests(unittest.TestCase):
         (self.root / "sessions").mkdir()
         (self.root / "sessions" / "test.session").touch()
 
-    def run_case(self, source, *args, client=""):
+    def run_case(self, source, *args, client="", timeout=20):
         result = subprocess.run(
             [sys.executable, "-B", "-c", textwrap.dedent(source), *args],
             cwd=self.root,
@@ -31,9 +31,94 @@ class SessionLockTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
             env={**os.environ, "PYTHONIOENCODING": "utf-8", "AUTOSENDER_CLIENT": client},
-            timeout=20,
+            timeout=timeout,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_profiles_release_locks_when_launcher_is_terminated(self):
+        profile = self.prepare_second_client()
+        for directory in (self.root, profile):
+            (directory / "sessions" / "test.session").unlink()
+        worker = self.root / "auto_senderNoPrem.py"
+        worker.rename(self.root / "worker_impl.py")
+        worker.write_text(textwrap.dedent("""
+            import os
+            import asyncio
+            import worker_impl
+            from pathlib import Path
+
+            name = os.environ["AUTOSENDER_CLIENT"] or "main"
+            Path(f"{name}.test.pid").write_text(str(os.getpid()))
+
+            async def idle_watcher():
+                Path(f"{name}.ready").touch()
+                await asyncio.Event().wait()
+
+            worker_impl.session_watcher = idle_watcher
+            asyncio.run(worker_impl.main())
+        """), encoding="utf-8")
+
+        self.run_case("""
+            import os
+            import signal
+            import subprocess
+            import sys
+            import time
+            from pathlib import Path
+
+            os.environ["PROXYLINE_API_KEY"] = ""
+            from worker_impl import try_lock_file
+
+            locks = {
+                "main": Path("auto_senderNoPrem.lock"),
+                "client2": Path("clients/client2/auto_senderNoPrem.lock"),
+            }
+
+            def busy(path):
+                if not path.exists():
+                    return False
+                handle = try_lock_file(path)
+                if handle is None:
+                    return True
+                handle.close()
+                return False
+
+            def wait_until(predicate):
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return True
+                    time.sleep(0.03)
+                return False
+
+            for attempt in range(2):
+                for profile in locks:
+                    Path(f"{profile}.ready").unlink(missing_ok=True)
+                launch = subprocess.Popen(
+                    [sys.executable, "-B", "launch_all_clients.py"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    assert wait_until(lambda: all(Path(f"{p}.ready").exists() for p in locks)), attempt
+                    assert all(busy(path) for path in locks.values())
+                    launch.terminate()
+                    launch.wait(timeout=5)
+                    assert wait_until(lambda: not any(busy(path) for path in locks.values())), (
+                        "A worker still holds its profile lock after the launcher exited"
+                    )
+                finally:
+                    if launch.poll() is None:
+                        launch.terminate()
+                        launch.wait(timeout=5)
+                    for profile, path in locks.items():
+                        pid_file = Path(f"{profile}.test.pid")
+                        if busy(path) and pid_file.is_file():
+                            try:
+                                os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                    wait_until(lambda: not any(busy(path) for path in locks.values()))
+        """, timeout=100)
 
     def test_proxy_alerts_use_only_the_owner_bot_in_additional_profiles(self):
         self.prepare_second_client()
