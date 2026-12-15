@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from time import monotonic, sleep
 
 from telethon import TelegramClient, events, utils
+from telethon.extensions import markdown
 from telethon.errors import FloodWaitError, ChatWriteForbiddenError, RPCError, UnauthorizedError, AuthKeyError, PeerFloodError
 from telethon.tl.functions import PingRequest
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -1338,9 +1339,12 @@ async def _send_forward(client, group, account, order_day):
     if not text:
         raise NoMessageTextError(get_message_file_path(account))
 
-    text = randomize_message_text(text)
-    ending = "\n\n" + random.choice(ENDING_PHRASES)
-    full_text = text + ending
+    if not CLIENT_NAME and re.search(r"\*\*.+?\*\*", text):
+        # В готовом посте main сохраняем авторский текст и выделения.
+        full_text, entities = markdown.parse(text)
+    else:
+        full_text = randomize_message_text(text) + "\n\n" + random.choice(ENDING_PHRASES)
+        entities = build_random_formatting(full_text)
 
     await simulate_human_presence(client, group, account)
 
@@ -1349,9 +1353,7 @@ async def _send_forward(client, group, account, order_day):
 
     if datetime.now().date() != order_day:
         return False
-    await client.send_message(
-        group, full_text, formatting_entities=build_random_formatting(full_text)
-    )
+    await client.send_message(group, full_text, formatting_entities=entities)
     return True
 
 

@@ -210,6 +210,27 @@ class SessionLockTests(unittest.TestCase):
             assert sender.load_autoreply_text(sender.ACCOUNTS[0]) == 'first reply'
         """)
 
+    def test_main_preserves_bold_post_and_emoji_offsets(self):
+        (self.root / "messages").mkdir()
+        (self.root / "messages/default.txt").write_text("📦 **Заголовок**\n• **Текст**", encoding="utf-8")
+        self.run_case("""
+            import asyncio
+            from datetime import date
+            from unittest.mock import AsyncMock, MagicMock
+            from telethon.tl.types import MessageEntityBold
+            import auto_senderNoPrem as sender
+
+            client = MagicMock()
+            client.send_message = AsyncMock()
+            sender.simulate_human_presence = AsyncMock()
+            sender.asyncio.sleep = AsyncMock()
+            asyncio.run(sender._send_forward(client, 'group', sender.ACCOUNTS[0], date.today()))
+            client.send_message.assert_awaited_once_with(
+                'group', '📦 Заголовок\\n• Текст',
+                formatting_entities=[MessageEntityBold(3, 9), MessageEntityBold(15, 5)],
+            )
+        """)
+
     def test_shared_proxy_limit_counts_both_clients_and_preserves_legacy_binding(self):
         profile = self.prepare_second_client()
         for directory in (self.root / "sessions", profile / "sessions"):
