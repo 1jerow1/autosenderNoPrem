@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -18,9 +17,6 @@ ROOT = Path(__file__).resolve().parent
 POLL_SECONDS = 5
 GRACE_SECONDS = 60
 RETRY_SECONDS = 60
-RESTART_WINDOW = 15 * 60
-MAX_RESTARTS = 3
-RESTART_FLAG = "auto_senderNoPrem.restart"
 
 
 def send_owner_message(text, owner_id, token_path):
@@ -96,127 +92,6 @@ def sender_running(root):
     return any(locked(path) for path in (root / "clients").glob("*/auto_senderNoPrem.lock"))
 
 
-def enable_restart(directory):
-    """Вызывается только после захвата блокировки рабочего профиля."""
-    flag = Path(directory) / RESTART_FLAG
-    previous = signal.getsignal(signal.SIGINT)
-
-    def manual_stop(signum, frame):
-        try:
-            flag.unlink(missing_ok=True)
-        finally:
-            if callable(previous):
-                previous(signum, frame)
-            else:
-                raise KeyboardInterrupt
-
-    signal.signal(signal.SIGINT, manual_stop)
-    flag.write_text(str(os.getpid()), encoding="ascii")
-
-
-def profile_paths(root):
-    yield "", root
-    for path in (root / "clients").glob("*"):
-        if path.is_dir() and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", path.name, re.I):
-            yield path.name, path
-
-
-def can_restart(directory):
-    if not (directory / RESTART_FLAG).is_file():
-        return False
-    config = directory / ("local_defaults.json" if directory == ROOT else "settings.json")
-    try:
-        settings = json.loads(config.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(settings, dict) and settings.get("send_mode", "burst") in ("burst", "spread")
-
-
-def restart_profiles(names):
-    """У нового общего окна своя консоль, поэтому в нём снова доступен Ctrl+C."""
-    python = Path(sys.executable)
-    env = os.environ.copy()
-    for key in ("AUTOSENDER_CLIENT", "AUTOSENDER_CONSOLE_LABEL", "AUTOSENDER_WATCH_LAUNCHER"):
-        env.pop(key, None)
-    env["AUTOSENDER_RESTART_PROFILES"] = json.dumps(sorted(names))
-    options = {}
-    if os.name == "nt":
-        python = python.with_name("python.exe")
-        options["creationflags"] = subprocess.CREATE_NEW_CONSOLE
-    subprocess.Popen([str(python), str(ROOT / "launch_all_clients.py")],
-                     cwd=ROOT, env=env, close_fds=True, **options)
-
-
-class RestartMonitor:
-    """Восстанавливает только профили, которые наблюдатель уже видел в работе."""
-
-    def __init__(self, notify, initial=None):
-        self.notify = notify
-        self.tracked = {} if initial is None else {initial: None}
-        self.attempts = {}
-        self.waiting = set()
-        self.notices = []
-        self.next_notice = 0
-
-    def check(self):
-        now = time.monotonic()
-        active = False
-        due = set()
-        directories = dict(profile_paths(ROOT))
-        for name in self.tracked.keys() - directories.keys():
-            del self.tracked[name]
-            self.attempts.pop(name, None)
-            self.waiting.discard(name)
-        for name, directory in directories.items():
-            if locked(directory / "auto_senderNoPrem.lock"):
-                active = True
-                self.tracked[name] = None
-                if name in self.waiting:
-                    self.waiting.remove(name)
-                    self.notices.append(f"🟢 [{name or 'main'}] Профиль снова запущен.")
-                continue
-            if name not in self.tracked:
-                continue
-            if not (directory / RESTART_FLAG).is_file():
-                self.tracked.pop(name)
-                self.waiting.discard(name)
-                self.attempts.pop(name, None)
-                continue
-            if self.tracked[name] is None:
-                self.tracked[name] = now + GRACE_SECONDS
-            if now < self.tracked[name]:
-                continue
-            recent = [t for t in self.attempts.get(name, []) if now - t < RESTART_WINDOW]
-            if len(recent) >= MAX_RESTARTS or not can_restart(directory):
-                reason = "исчерпаны три попытки за 15 минут" if len(recent) >= MAX_RESTARTS else "проверьте настройки"
-                self.notices.append(f"🔴 [{name or 'main'}] Автозапуск остановлен, {reason}. Нужен ручной запуск.")
-                self.tracked.pop(name)
-                self.attempts.pop(name, None)
-                self.waiting.discard(name)
-                continue
-            if not locked(directory / "auto_senderNoPrem.lock"):
-                self.attempts[name] = recent + [now]
-                self.tracked[name] = now + GRACE_SECONDS
-                self.waiting.add(name)
-                due.add(name)
-
-        if due:
-            labels = ", ".join(sorted(name or "main" for name in due))
-            try:
-                restart_profiles(due)
-                self.notices.append(f"🔄 AutoSender остановился. Перезапускаю профили – {labels}.")
-            except OSError as exc:
-                self.notices.append(f"🔴 Не удалось запустить {labels} ({type(exc).__name__}).")
-
-        if self.notices and now >= self.next_notice:
-            text = "\n".join(self.notices)
-            logging.info("%s", text)
-            if self.notify(text):
-                self.notices.clear()
-            self.next_notice = now + RETRY_SECONDS if self.notices else 0
-        return active or bool(self.tracked) or bool(self.notices)
-
-
 def watch(running, notify):
     stopped_at = None
     retry_at = None
@@ -248,7 +123,7 @@ def watch(running, notify):
         time.sleep(POLL_SECONDS)
 
 
-def start_watchdog(profile=None):
+def start_watchdog():
     """Запуск без общей консоли и без наследования канала запускающего скрипта."""
     if locked(ROOT / "sender_watchdog.lock"):
         return
@@ -260,11 +135,8 @@ def start_watchdog(profile=None):
         options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
-    command = [str(python), "-B", str(ROOT / "sender_watchdog.py"), "--watch"]
-    if profile is not None:
-        command.append("--initial=" + profile)
     subprocess.Popen(
-        command,
+        [str(python), "-B", str(ROOT / "sender_watchdog.py"), "--watch"],
         cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True, **options,
     )
@@ -272,7 +144,6 @@ def start_watchdog(profile=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--initial", help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--watch", action="store_true", help="работать в текущем процессе")
     mode.add_argument("--start", action="store_true", help="подключиться к работающим профилям в фоне")
@@ -293,7 +164,7 @@ def main():
             logging.basicConfig(filename=ROOT / "sender_watchdog.log", level=logging.INFO,
                                 format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
             logging.info("Наблюдатель запущен")
-            watch(RestartMonitor(notify_owner, args.initial).check, notify_owner)
+            watch(lambda: sender_running(ROOT), notify_owner)
 
 
 if __name__ == "__main__":

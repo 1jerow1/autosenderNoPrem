@@ -37,7 +37,7 @@ from launch_all_clients import format_client_label
 from incoming_reports import IncomingReports
 from monitoring import ProfileMonitor
 from report_topics import ReportTopics
-from sender_watchdog import enable_restart, send_owner_message, start_watchdog
+from sender_watchdog import send_owner_message, start_watchdog
 # ------------------- Настройки -------------------
 # Аккаунты, прокси и текст рассылки больше не хранятся в коде — см.:
 #   sessions/*.session — просто кладём готовый .session файл в папку sessions/,
@@ -2632,8 +2632,7 @@ async def main():
         return
     if __name__ == "__main__":
         try:
-            enable_restart(BASE_DIR)
-            start_watchdog(CLIENT_NAME)
+            start_watchdog()
         except OSError as exc:
             logging.error("Не удалось запустить наблюдатель за остановкой (%s)", type(exc).__name__)
     spawn(MONITOR.run(CONNECTED_CLIENTS), "мониторинг аккаунтов и входящих")

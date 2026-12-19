@@ -2,7 +2,6 @@ import io
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -10,7 +9,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import sender_watchdog as watchdog
 
@@ -82,6 +81,21 @@ class WatchdogTests(unittest.TestCase):
                 self.assertFalse(watchdog.notify_owner("test"))
             self.assertNotIn("secret", str(logs.output))
 
+    def test_stop_only_notifies_even_with_old_restart_flag(self):
+        (self.root / "auto_senderNoPrem.restart").write_text("123", encoding="ascii")
+        (self.root / "local_defaults.json").write_text("{}", encoding="utf-8")
+        with (patch.object(watchdog, "ROOT", self.root),
+              patch.object(sys, "argv", ["sender_watchdog.py", "--watch"]),
+              patch.object(watchdog.logging, "basicConfig"),
+              patch.object(watchdog, "GRACE_SECONDS", 0),
+              patch.object(watchdog.time, "sleep"),
+              patch.object(watchdog, "notify_owner", return_value=True) as notify,
+              patch.object(subprocess, "Popen") as launch):
+            watchdog.main()
+            notify.assert_called_once()
+            self.assertIn("остановлен", notify.call_args.args[0])
+            launch.assert_not_called()
+
     def test_second_watcher_exits_before_monitoring(self):
         with (patch.object(watchdog, "ROOT", self.root),
               patch.object(sys, "argv", ["sender_watchdog.py", "--watch"]),
@@ -106,6 +120,10 @@ class WatchdogTests(unittest.TestCase):
             impl.GRACE_SECONDS = 0.3
             impl.POLL_SECONDS = 0.05
             impl.main()
+            # Windows удерживает рабочий каталог даже после освобождения блокировки.
+            impl.logging.shutdown()
+            impl.os.chdir(impl.ROOT.parent)
+            (impl.ROOT / "finished").touch()
         """), encoding="utf-8")
         sender = textwrap.dedent("""
             import os, time
@@ -125,158 +143,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(result.returncode, 17)
         notice = self.root / "notices.txt"
         deadline = time.monotonic() + 10
-        while not notice.exists() or watchdog.locked(self.root / "sender_watchdog.lock"):
+        while not (self.root / "finished").exists() or watchdog.locked(self.root / "sender_watchdog.lock"):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
         self.assertEqual(len(notice.read_text(encoding="utf-8").splitlines()), 1)
-
-
-class RestartTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.other = self.root / "clients" / "other"
-        self.other.mkdir(parents=True)
-        self.enterContext(patch.object(watchdog, "ROOT", self.root))
-        self.clock = self.enterContext(patch.object(watchdog.time, "monotonic", return_value=0))
-        self.real_restart = watchdog.restart_profiles
-        self.launch = self.enterContext(patch.object(watchdog, "restart_profiles"))
-        self.notify = Mock(return_value=True)
-        self.monitor = watchdog.RestartMonitor(self.notify)
-        (self.root / "local_defaults.json").write_text("{}")
-        (self.other / "settings.json").write_text("{}")
-        for path in (self.root, self.other):
-            (path / watchdog.RESTART_FLAG).write_text("123")
-
-    def running(self, path):
-        handle = self.enterContext((path / "auto_senderNoPrem.lock").open("a+b"))
-        self.assertTrue(watchdog.acquire(handle))
-        return handle
-
-    def check(self, now):
-        self.clock.return_value = now
-        return self.monitor.check()
-
-    def test_only_failed_profile_restarts_then_confirms_lock(self):
-        self.running(self.root)
-        other = self.running(self.other)
-        self.check(0)
-        other.close()
-        self.check(5)
-        self.check(64)
-        self.launch.assert_not_called()
-        self.check(65)
-        self.launch.assert_called_once_with({"other"})
-        self.running(self.other)
-        self.check(70)
-        self.assertIn("снова запущен", self.notify.call_args.args[0])
-        self.check(500)
-        self.launch.assert_called_once()
-
-    def test_rapid_manual_restart_clears_pending_attempt(self):
-        main = self.running(self.root)
-        self.check(0)
-        main.close()
-        self.check(5)
-        self.running(self.root)
-        self.check(10)
-        self.check(80)
-        self.launch.assert_not_called()
-
-    def test_ctrl_c_disarms_only_current_profile(self):
-        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-        main = self.running(self.root)
-        watchdog.enable_restart(self.root)
-        self.check(0)
-        with self.assertRaises(KeyboardInterrupt):
-            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
-        main.close()
-        self.assertFalse(self.check(5))
-        self.check(90)
-        self.launch.assert_not_called()
-        self.assertTrue((self.other / watchdog.RESTART_FLAG).exists())
-
-    def test_crash_before_first_poll_and_repeated_start_failures(self):
-        self.monitor = watchdog.RestartMonitor(self.notify, initial="")
-        self.launch.side_effect = OSError()
-        self.check(0)
-        for t in (60, 120, 180, 240, 300, 1500):
-            self.check(t)
-        self.assertEqual(self.launch.call_count, 3)
-        self.assertIn("ручной запуск", self.notify.call_args.args[0])
-        self.assertTrue(all(call.args == ({""},) for call in self.launch.call_args_list))
-
-    def test_skips_test_mode_and_profiles_never_seen(self):
-        other = self.running(self.other)
-        self.check(0)
-        other.close()
-        (self.other / "settings.json").write_text('{"send_mode": "mention_test"}')
-        self.check(5)
-        self.check(65)
-        self.launch.assert_not_called()
-        self.assertIn("настройки", self.notify.call_args.args[0])
-
-    def test_combined_restart_does_not_depend_on_bot(self):
-        handles = [self.running(path) for path in (self.root, self.other)]
-        self.notify.return_value = False
-        self.check(0)
-        for handle in handles:
-            handle.close()
-        self.check(5)
-        self.check(65)
-        self.launch.assert_called_once_with({"", "other"})
-        self.running(self.root)
-        self.running(self.other)
-        self.notify.return_value = True
-        self.check(125)
-        self.assertEqual(self.notify.call_count, 2)
-
-    def test_launcher_receives_only_selected_profiles(self):
-        import launch_all_clients
-
-        with (patch.object(launch_all_clients, "__file__", str(self.root / "launch_all_clients.py")),
-              patch.dict(os.environ, {"AUTOSENDER_RESTART_PROFILES": '["other"]'}),
-              patch.object(subprocess, "Popen") as popen):
-            popen.return_value.wait.return_value = 0
-            self.assertEqual(launch_all_clients.main(), 0)
-            popen.assert_called_once()
-            self.assertEqual(popen.call_args.kwargs["env"]["AUTOSENDER_CLIENT"], "other")
-            self.assertNotIn("AUTOSENDER_RESTART_PROFILES", popen.call_args.kwargs["env"])
-
-    def test_real_launcher_recovers_only_the_failed_worker(self):
-        # Отдельная папка без рабочих конфигов и сессий. Консоль во время теста скрыта.
-        import launch_all_clients
-
-        shutil.copyfile(launch_all_clients.__file__, self.root / "launch_all_clients.py")
-        (self.root / "auto_senderNoPrem.py").write_text(textwrap.dedent("""
-            import os
-            from pathlib import Path
-            name = os.environ["AUTOSENDER_CLIENT"] or "main"
-            Path(name + ".started").touch()
-        """), encoding="utf-8")
-        real_popen = subprocess.Popen
-        workers = []
-
-        def launch(command, **options):
-            if os.name == "nt":
-                self.assertEqual(options["creationflags"], subprocess.CREATE_NEW_CONSOLE)
-                options["creationflags"] = subprocess.CREATE_NO_WINDOW
-            self.assertNotIn("AUTOSENDER_WATCH_LAUNCHER", options["env"])
-            workers.append(real_popen(command, **options))
-            return workers[-1]
-
-        with (patch.object(subprocess, "Popen", launch),
-              patch.dict(os.environ, {"AUTOSENDER_WATCH_LAUNCHER": "1"})):
-            self.launch.side_effect = self.real_restart
-            self.running(self.root)
-            other = self.running(self.other)
-            self.check(0)
-            other.close()
-            self.check(5)
-            self.check(65)
-            self.assertEqual(len(workers), 1)
-            self.assertEqual(workers[0].wait(timeout=15), 0)
-        self.assertTrue((self.root / "other.started").exists())
-        self.assertFalse((self.root / "main.started").exists())
