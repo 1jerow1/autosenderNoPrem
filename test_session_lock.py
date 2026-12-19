@@ -35,6 +35,26 @@ class SessionLockTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_hourly_slots_survive_night_restart_and_overrun(self):
+        self.run_case("""
+            from datetime import datetime, timedelta
+            import auto_senderNoPrem as sender
+
+            accounts = [{"session_name": n} for n in ("b", "c", "100", "a")]
+            sender.ACCOUNTS = accounts
+            opening = datetime(2026, 12, 2, 9)
+            for hour in range(15):
+                start = opening + timedelta(hours=hour)
+                now = start - timedelta(seconds=1)
+                slots = [sender.next_cycle_start(a, now) for a in accounts]
+                assert slots == [start + timedelta(minutes=m) for m in (30, 45, 0, 15)]
+            for now in (opening - timedelta(hours=9), opening - timedelta(minutes=1)):
+                assert sender.next_cycle_start(accounts[1], now) == opening + timedelta(minutes=45)
+            assert sender.next_cycle_start(accounts[0], opening + timedelta(minutes=96)) == opening + timedelta(minutes=150)
+            sender.PENDING_REMOVAL.add("a")
+            assert sender.next_cycle_start(accounts[1], opening) == opening + timedelta(minutes=40)
+        """)
+
     def test_profiles_release_locks_when_launcher_is_terminated(self):
         profile = self.prepare_second_client()
         for directory in (self.root, profile):
@@ -360,7 +380,7 @@ class SessionLockTests(unittest.TestCase):
                 sender.rest_with_keepalive = during_startup
                 sender.bulk_join_via_folder_link = AsyncMock()
                 sender.PENDING_REMOVAL.add(account['session_name'])
-                assert await sender.run_connected_account(account, client, 0, asyncio.get_running_loop().time())
+                assert await sender.run_connected_account(account, client)
 
             asyncio.run(run())
         """, client="client2")
@@ -480,7 +500,7 @@ class SessionLockTests(unittest.TestCase):
                         pass
 
                     async def rest(client, account, seconds):
-                        if seconds == 600 and overnight:
+                        if overnight:
                             Clock.current = datetime(2026, 12, 2, 9)
 
                     async def run():
@@ -498,7 +518,7 @@ class SessionLockTests(unittest.TestCase):
                         with patch.object(sender.random, "sample", return_value=["bravo", "alpha"]), \\
                              patch.object(sender.random, "shuffle", side_effect=list.reverse):
                             try:
-                                await sender.run_connected_account(account, Client(), 0, asyncio.get_running_loop().time())
+                                await sender.run_connected_account(account, Client())
                             except AttemptedSend:
                                 pass
                         first_group = "bravo" if overnight else "charlie"
@@ -599,7 +619,7 @@ class SessionLockTests(unittest.TestCase):
                 sender.rest_with_keepalive = AsyncMock()
                 sender.PENDING_REMOVAL.add(account["session_name"])
                 await sender.run_connected_account(
-                    account, Client(), 0, asyncio.get_running_loop().time()
+                    account, Client()
                 )
 
             asyncio.run(start())
@@ -690,7 +710,7 @@ class SessionLockTests(unittest.TestCase):
                     assert sorted(c.args[0] for c in inbox.record.await_args_list) == list(range(1, 8))
 
                 sender.run_sending_cycles = exercise
-                await sender.run_connected_account(sender.ACCOUNTS[0], client, 0, 0)
+                await sender.run_connected_account(sender.ACCOUNTS[0], client)
 
             asyncio.run(check())
         """)

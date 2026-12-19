@@ -215,67 +215,40 @@ BURST_PAUSE_RANGE = (1.0, 3.0)
 # перед вечерним отчётом) — выключается тут одной строкой.
 ENABLE_SPAMBOT_CHECK = False
 
-# Разбежка старта: при запуске скрипта аккаунты начинают РАССЫЛКУ не одновременно,
-# а равномерно распределяются по длительности одного цикла (cycle_target_minutes) —
-# чем больше аккаунтов, тем меньше интервал между ними. Например, при цикле
-# 60 минут: 2 аккаунта — разброс в получаса, 60 аккаунтов — примерно по минуте.
-# Подключаются же все сразу и с первой секунды отвечают на личку автоответом;
-# до своей очереди аккаунт просто «отдыхает» на связи (см. rest_with_keepalive).
-STARTUP_STAGGER_JITTER = 0.2  # ±20% случайного джиттера вокруг расчётной точки
-
 # Эти аккаунты (имя .session без расширения) стартуют первыми, остальные — за
 # ними в обычном порядке. Меняется только очередь старта, а не порядок
 # ACCOUNTS, от которого зависит распределение прокси.
 FIRST_IN_QUEUE = ["100"]
 
 
-def get_startup_stagger_seconds(account):
-    if not ACCOUNTS:
-        return 0
-    interval = (cycle_target_minutes * 60) / len(ACCOUNTS)
-    queue = (
-        [a for a in ACCOUNTS if a["session_name"] in FIRST_IN_QUEUE]
-        + [a for a in ACCOUNTS if a["session_name"] not in FIRST_IN_QUEUE]
+def next_cycle_start(account, now):
+    # Отсчёт от открытия рассылки каждый день, независимо от прошлых задержек.
+    queue = sorted(
+        (a["session_name"] for a in ACCOUNTS if a["session_name"] not in PENDING_REMOVAL),
+        key=lambda name: (name not in FIRST_IN_QUEUE, name),
     )
-    index = queue.index(account)
-
-    # Порядок после перезапуска сохраняется: если аккаунт уже работал, он
-    # продолжает в своё прежнее время цикла (старт прошлого цикла + N часов),
-    # а не встаёт в очередь заново по алфавиту.
-    saved = load_next_cycle_time(account)
-    if saved is not None:
-        now = datetime.now()
-        period = timedelta(minutes=cycle_target_minutes)
-        # Сдвигаем на целые циклы в окно [сейчас, сейчас + цикл) — минута
-        # часа аккаунта при этом не меняется (и при простое, и если время в
-        # файле дальше одного цикла вперёд).
-        steps = (saved - now) // period
-        saved -= steps * period
-        return (saved - now).total_seconds()
-
-    jitter = random.uniform(-interval * STARTUP_STAGGER_JITTER, interval * STARTUP_STAGGER_JITTER)
-    return max(0, index * interval + jitter)
+    name = account["session_name"]
+    if name not in queue:
+        return now
+    period = timedelta(minutes=cycle_target_minutes)
+    opening = datetime.combine(now.date(), SEND_START)
+    first = opening + period * queue.index(name) / len(queue)
+    target = first
+    if now > first:
+        target += ((now - first) // period) * period
+        if target < now:
+            target += period
+    if target.date() != now.date() or target.time() > SEND_END:
+        return first + timedelta(days=1)
+    return target
 
 
-def get_schedule_file(account):
-    return os.path.join(ACCOUNTS_STATE_DIR, account["session_name"], "next_cycle.json")
+async def wait_for_cycle(client, account):
+    now = datetime.now()
+    target = next_cycle_start(account, now)
+    log(account, "info", f"Следующий цикл рассылки в {target:%d.%m %H:%M:%S}")
+    await rest_with_keepalive(client, account, (target - now).total_seconds())
 
-
-def load_next_cycle_time(account):
-    data = read_json_file(get_schedule_file(account), {})
-    try:
-        return datetime.fromisoformat(data["next_cycle"])
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def save_next_cycle_time(account, when):
-    path = get_schedule_file(account)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        atomic_write_json(path, {"next_cycle": when.isoformat(timespec="seconds")})
-    except OSError as e:
-        logging.warning(f"[{account['session_name']}] ⚠ Не удалось сохранить время следующего цикла: {e}")
 
 # Прогрев нового аккаунта: первые несколько дней паузы между сообщениями
 # увеличиваются в N раз (день 1 — самый медленный тем, дальше быстрее),
@@ -1075,9 +1048,13 @@ async def bulk_join_via_folder_link(client, account):
 #         f.write(chat + "\n")
 
 
+SEND_START = time(9, 0)
+SEND_END = time(23, 59)
+
+
 def in_allowed_time():
     now = datetime.now().time()
-    return time(9, 0) <= now <= time(23, 59)
+    return SEND_START <= now <= SEND_END
 
 
 # Слать только в группы из текущей ссылки-папки: groups_joined.txt пишет
@@ -2341,12 +2318,6 @@ async def account_sender(account):
 
 
 async def run_account(account):
-    # Разбежка старта относится только к НАЧАЛУ РАССЫЛКИ (см. ниже), а не к
-    # подключению: подключиться и повесить автоответчик нужно сразу — аккаунт
-    # должен быть на связи с первой секунды, а не через час после запуска.
-    stagger = get_startup_stagger_seconds(account)
-    connect_started = asyncio.get_running_loop().time()
-
     client = await connect_with_retries(account)
     if client is None:
         return
@@ -2373,7 +2344,7 @@ async def run_account(account):
         CONNECTED_CLIENTS[name] = client
         MONITOR.heartbeat(name)
         daily_report = spawn(send_daily_report(account, client), f"ежедневные проверки {name}")
-        remove_session = await run_connected_account(account, client, stagger, connect_started)
+        remove_session = await run_connected_account(account, client)
     finally:
         CONNECTED_CLIENTS.pop(account["session_name"], None)
         if daily_report is not None:
@@ -2387,7 +2358,7 @@ async def run_account(account):
             remove_dead_session(account)
 
 
-async def run_connected_account(account, client, stagger, connect_started):
+async def run_connected_account(account, client):
     """Ведёт аккаунт до остановки. True запрашивает удаление после отключения."""
     replied_users = set()
     reply_locks = {}
@@ -2428,21 +2399,12 @@ async def run_connected_account(account, client, stagger, connect_started):
             log(account, "error", f"Ошибка авто-ответчика: {e}")
 
     async with inbox:
-        return await run_sending_cycles(account, client, stagger, connect_started)
+        return await run_sending_cycles(account, client)
 
 
-async def run_sending_cycles(account, client, stagger, connect_started):
-    # Разбежка старта: до своей очереди аккаунт уже на связи (автоответчик
-    # выше работает), просто не рассылает. Ждём с проверкой связи.
-    # Время подключения (например, пока ждали прокси) вычитаем, а сохранённое
-    # время цикла пересчитываем от «сейчас» — чтобы не сбить порядок.
-    if load_next_cycle_time(account) is not None:
-        stagger = get_startup_stagger_seconds(account)
-    else:
-        stagger = max(0, stagger - (asyncio.get_running_loop().time() - connect_started))
-    log(account, "info", f"⏳ Разбежка старта: аккаунт на связи, рассылка начнётся через {stagger:.0f} сек")
+async def run_sending_cycles(account, client):
     try:
-        await rest_with_keepalive(client, account, stagger)
+        await wait_for_cycle(client, account)
     except (UnauthorizedError, AuthKeyError) as e:
         await stop_account(client, account, e)
         return
@@ -2466,7 +2428,16 @@ async def run_sending_cycles(account, client, stagger, connect_started):
 
     last_assigned_groups = None
 
+    first_cycle = True
     while True:
+        if not first_cycle:
+            try:
+                await wait_for_cycle(client, account)
+            except (UnauthorizedError, AuthKeyError) as e:
+                await stop_account(client, account, e)
+                return
+        first_cycle = False
+
         if account["session_name"] in PENDING_REMOVAL:
             log(account, "error", "☠ Аккаунт помечен на удаление (0 сообщений за день) — удаляем .session и освобождаем прокси")
             return True
@@ -2495,9 +2466,6 @@ async def run_sending_cycles(account, client, stagger, connect_started):
 
         stats = {"success": 0, "forbidden": 0, "flood": 0, "error": 0, "lurk": 0, "skipped": 0}
         start_time = datetime.now()
-        total_seconds = cycle_target_minutes * 60
-        save_next_cycle_time(account, start_time + timedelta(seconds=total_seconds))
-
         try:
             all_groups = await run_with_timeout(
                 client, account, get_joined_groups(client, account), "получение списка диалогов"
@@ -2506,7 +2474,6 @@ async def run_sending_cycles(account, client, stagger, connect_started):
             await stop_account(client, account, e)
             return
         except asyncio.TimeoutError:
-            await asyncio.sleep(10)
             continue
 
         # Свежевступленные группы (обычно после bulk_join_via_folder_link)
@@ -2520,12 +2487,7 @@ async def run_sending_cycles(account, client, stagger, connect_started):
             last_assigned_groups = valid_groups
 
         if not valid_groups:
-            logging.error(f"{account['session_name']}: нет групп → пауза 10 мин")
-            try:
-                await rest_with_keepalive(client, account, 600)
-            except (UnauthorizedError, AuthKeyError) as e:
-                await stop_account(client, account, e)
-                return
+            logging.error(f"{account['session_name']}: нет групп, ждём следующего цикла")
             continue
 
         for group in valid_groups:
@@ -2537,9 +2499,6 @@ async def run_sending_cycles(account, client, stagger, connect_started):
             if datetime.now().date() != order_day:
                 break
 
-        if datetime.now().date() != order_day:
-            continue
-
         # Отчёты в личку владельцу убраны (см. send_evening_summary) — итоги
         # цикла просто уходят в общий лог-файл, а не отдельным сообщением.
         log(
@@ -2549,15 +2508,6 @@ async def run_sending_cycles(account, client, stagger, connect_started):
             f"FloodWait {stats['flood']}, ошибки {stats['error']}, "
             f"разведка {stats['lurk']}, пропущено {stats['skipped']}"
         )
-
-        # Остаток цикла — «отдых»: аккаунт на связи и отвечает на личку, а
-        # мы следим, чтобы связь не пропала (см. rest_with_keepalive).
-        elapsed = (datetime.now() - start_time).total_seconds()
-        try:
-            await rest_with_keepalive(client, account, max(0, total_seconds - elapsed))
-        except (UnauthorizedError, AuthKeyError) as e:
-            await stop_account(client, account, e)
-            return
 
 
 # Открытые lock-файлы — держим ссылки до конца процесса, иначе файл закроется
