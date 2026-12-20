@@ -266,7 +266,6 @@ WARMUP_MULTIPLIERS = [3.0, 2.0, 1.5]  # множитель паузы для д�
 # аккаунт набирает обороты постепенно, а не спамит на полную мощность с
 # первого дня. После конца списка — лимита нет.
 #
-FIRST_DAY_JOIN_INTERVAL = 300
 WARMUP_SEND_LIMITS = [150, 300, 500, 800]
 
 
@@ -1029,9 +1028,7 @@ async def join_first_day_groups(client, account, first_day):
                                     "проверка членства в группах")
     for group in joined:
         targets.pop(group.rsplit("/", 1)[-1].lower(), None)
-    for index, name in enumerate(targets):
-        if index:
-            await wait_between_joins(client, account, FIRST_DAY_JOIN_INTERVAL)
+    for name in targets:
         while True:
             if not is_lurk_only_day(first_day):
                 return

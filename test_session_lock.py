@@ -656,13 +656,12 @@ class SessionLockTests(unittest.TestCase):
             asyncio.run(run())
             expected = ["group" + str(i) for i in range(1, 6)]
             assert [c.args[1] for c in s._do_join.await_args_list] == expected
-            assert [c.args[2] for c in s.rest_with_keepalive.await_args_list] == [300] * 4
-            s.rest_with_keepalive.reset_mock()
+            s.rest_with_keepalive.assert_not_awaited()
             s._do_join = AsyncMock(side_effect=[s.FloodWaitError(None, capture=900)] + [None]*5)
             asyncio.run(run())
             assert [c.args[1] for c in s._do_join.await_args_list] == ["group1"] + expected
             waits = [c.args[2] for c in s.rest_with_keepalive.await_args_list]
-            assert 1020 <= waits[0] <= 1080 and waits[1:] == [300]*4, waits
+            assert len(waits) == 1 and 1020 <= waits[0] <= 1080, waits
             assert client.flood_sleep_threshold == 60
             s._do_join = AsyncMock(side_effect=s.FloodWaitError(None, capture=900))
             s.rest_with_keepalive = AsyncMock(side_effect=asyncio.CancelledError)
