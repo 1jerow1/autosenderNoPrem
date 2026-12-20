@@ -267,7 +267,7 @@ WARMUP_MULTIPLIERS = [3.0, 2.0, 1.5]  # множитель паузы для д�
 # первого дня. После конца списка — лимита нет.
 #
 FIRST_DAY_JOIN_LIMIT = 3
-FIRST_DAY_JOIN_INTERVAL = 600
+FIRST_DAY_JOIN_INTERVAL = 300
 WARMUP_SEND_LIMITS = [150, 300, 500, 800]
 
 

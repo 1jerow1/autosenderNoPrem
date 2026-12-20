@@ -641,7 +641,7 @@ class SessionLockTests(unittest.TestCase):
                 await s.join_first_day_groups(None, account, date.today())
             asyncio.run(run())
             assert [c.args[1] for c in s._do_join.await_args_list] == ["group1", "group2", "group3"]
-            assert s.rest_with_keepalive.await_count == 2
+            assert [c.args[2] for c in s.rest_with_keepalive.await_args_list] == [300, 300]
             s._do_join = AsyncMock(side_effect=s.FloodWaitError(None, capture=900))
             asyncio.run(run())
             assert s._do_join.await_count == 1
