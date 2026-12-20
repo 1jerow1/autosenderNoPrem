@@ -637,6 +637,44 @@ class SessionLockTests(unittest.TestCase):
             assert events == ["wait"], events
         """)
 
+    def test_daipoparit_skips_unavailable_groups_but_stops_on_account_errors(self):
+        self.run_case("""
+            import asyncio
+            from datetime import date
+            from types import SimpleNamespace
+            from unittest.mock import AsyncMock, Mock
+            from telethon import errors
+            import auto_senderNoPrem as s
+
+            names = ["missing", "privatechat", "invalidname", "personal", "pending", "available"]
+            s.load_groups = lambda path: names
+            s.get_joined_groups = AsyncMock(return_value=[])
+            s.rest_with_keepalive = AsyncMock()
+            s.log = Mock()
+            client = SimpleNamespace(flood_sleep_threshold=60)
+            def run():
+                asyncio.run(s.join_first_day_groups(client, s.ACCOUNTS[0], date.today()))
+
+            s._do_join = AsyncMock(side_effect=[
+                ValueError('No user has "missing" as username'),
+                errors.ChannelPrivateError(None),
+                errors.UsernameInvalidError(None),
+                TypeError("Cannot cast InputPeerUser to any kind of InputChannel."),
+                errors.InviteRequestSentError(None),
+                None,
+            ])
+            run()
+            assert [c.args[1] for c in s._do_join.await_args_list] == names
+            assert s.rest_with_keepalive.await_count == len(names) - 1
+            assert "@missing" in s.log.call_args_list[0].args[2]
+            assert "@available" in s.log.call_args.args[2]
+            for error in (errors.ChannelsTooMuchError(None), errors.PeerFloodError(None),
+                          OSError("offline"), ValueError("unexpected")):
+                s._do_join = AsyncMock(side_effect=error)
+                run()
+                assert s._do_join.await_count == 1, error
+        """)
+
     def test_daipoparit_direct_join_limits(self):
         self.run_case("""
             import asyncio

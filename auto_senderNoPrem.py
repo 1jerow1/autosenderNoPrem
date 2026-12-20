@@ -20,7 +20,7 @@ from datetime import datetime, time, timedelta
 from contextlib import contextmanager
 from time import monotonic, sleep
 
-from telethon import TelegramClient, events, utils
+from telethon import TelegramClient, errors, events, utils
 from telethon.extensions import markdown
 from telethon.errors import FloodWaitError, ChatWriteForbiddenError, RPCError, UnauthorizedError, AuthKeyError, PeerFloodError
 from telethon.tl.functions import PingRequest
@@ -1002,6 +1002,23 @@ async def join_without_auto_sleep(client, group):
         client.flood_sleep_threshold = previous
 
 
+def is_group_join_error(exc):
+    """Ошибки конкретной группы, при которых можно продолжить обход списка."""
+    if isinstance(exc, (errors.UsernameNotOccupiedError, errors.UsernameInvalidError,
+                        errors.ChannelPrivateError, errors.ChannelInvalidError,
+                        errors.ChannelPublicGroupNaError, errors.UserBannedInChannelError,
+                        errors.ChatAdminInviteRequiredError, errors.InviteRequestSentError,
+                        UserAlreadyParticipantError)):
+        return True
+    # При разрешении @username Telethon оборачивает ошибку Telegram в ValueError.
+    if isinstance(exc, ValueError):
+        return (isinstance(exc.__cause__, errors.UsernameNotOccupiedError)
+                or str(exc).startswith(('No user has "', 'Cannot find any entity corresponding to "',
+                                        'Could not find the input entity for ')))
+    # Имя может теперь указывать на пользователя вместо группы.
+    return isinstance(exc, TypeError) and str(exc).endswith(" to any kind of InputChannel.")
+
+
 async def join_first_day_groups(client, account, first_day):
     """Однократный проход по публичным группам daiPoparit без ссылки-папки."""
     path = join_wait_file(account)
@@ -1047,7 +1064,12 @@ async def join_first_day_groups(client, account, first_day):
                 await wait_between_joins(client, account, delay)
             except (UnauthorizedError, AuthKeyError):
                 raise
-            except (RPCError, ValueError, OSError) as exc:
+            except (RPCError, ValueError, TypeError, OSError) as exc:
+                if is_group_join_error(exc):
+                    log(account, "warning", f"Пропускаем @{name} – {exc}")
+                    break
+                if isinstance(exc, TypeError):
+                    raise
                 log(account, "warning", f"Вступления остановлены – {exc}")
                 return
 
