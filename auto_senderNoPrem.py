@@ -2438,32 +2438,34 @@ async def run_connected_account(account, client):
 
 
 async def run_sending_cycles(account, client):
+    # Только прямые вступления daiPoparit могут начаться до окна рассылки.
+    direct_join = (CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
+                   and not os.path.exists(get_first_day_file(account))
+                   and not load_groups(FOLDER_INVITE_LINK_FILE))
     try:
-        await wait_for_cycle(client, account)
+        if not direct_join:
+            await wait_for_cycle(client, account)
+
+        # Фиксируем первый запуск до запроса, чтобы рестарт не повторил вступления.
+        is_first_run = not os.path.exists(get_first_day_file(account))
+        first_day = get_account_first_day(account)
+        if is_first_run:
+            try:
+                if direct_join:
+                    await join_first_day_groups(client, account, first_day)
+                else:
+                    await run_with_timeout(
+                        client, account, bulk_join_via_folder_link(client, account),
+                        "массовое вступление по ссылке-папке",
+                    )
+            except asyncio.TimeoutError:
+                pass
+
+        if direct_join:
+            await wait_for_cycle(client, account)
     except (UnauthorizedError, AuthKeyError) as e:
         await stop_account(client, account, e)
         return
-
-    # Сохраняем дату до запроса к Telegram, чтобы перезапуск после ошибки
-    # или остановки не приводил к повторной попытке вступления.
-    is_first_run = not os.path.exists(get_first_day_file(account))
-    first_day = get_account_first_day(account)
-
-    if is_first_run:
-        try:
-            if (CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
-                    and not load_groups(FOLDER_INVITE_LINK_FILE)):
-                await join_first_day_groups(client, account, first_day)
-            else:
-                await run_with_timeout(
-                    client, account, bulk_join_via_folder_link(client, account),
-                    "массовое вступление по ссылке-папке",
-                )
-        except asyncio.TimeoutError:
-            pass
-        except (UnauthorizedError, AuthKeyError) as e:
-            await stop_account(client, account, e)
-            return
 
     last_assigned_groups = None
 

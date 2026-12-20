@@ -603,6 +603,28 @@ class SessionLockTests(unittest.TestCase):
                 assert Path("sessions/test.session.lock").is_file()
         """)
 
+    def test_daipoparit_night_join_before_send_window(self):
+        self.run_case("""
+            import asyncio
+            import auto_senderNoPrem as s
+            s.CLIENT_NAME = "daiPoparit"
+            s.in_allowed_time = lambda: False
+            events = []
+            async def join(*args):
+                events.append("join")
+            async def wait(*args):
+                events.append("wait")
+                raise asyncio.CancelledError
+            s.join_first_day_groups = join
+            s.wait_for_cycle = wait
+            for _ in range(2):
+                try:
+                    asyncio.run(s.run_sending_cycles(s.ACCOUNTS[0], None))
+                except asyncio.CancelledError:
+                    pass
+            assert events == ["join", "wait", "wait"], events
+        """)
+
     def test_daipoparit_direct_join_limits(self):
         self.run_case("""
             import asyncio
