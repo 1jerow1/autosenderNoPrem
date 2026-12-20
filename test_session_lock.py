@@ -603,6 +603,123 @@ class SessionLockTests(unittest.TestCase):
                 assert Path("sessions/test.session.lock").is_file()
         """)
 
+    def prepare_daipoparit_folders(self):
+        profile = self.prepare_second_client().rename(self.root / "clients" / "daiPoparit")
+        (self.root / "proxies.txt").write_text("127.0.0.1:1080", encoding="utf-8")
+        (self.root / "folder_invite_link.txt").write_text("https://t.me/addlist/shared")
+        (profile / "folder_invite_links.txt").write_text(
+            "https://t.me/addlist/first\nhttps://t.me/addlist/second\n", encoding="utf-8-sig",
+        )
+
+    def test_daipoparit_joins_both_folders_on_proxied_client_before_send_window(self):
+        self.prepare_daipoparit_folders()
+        self.run_case("""
+            import asyncio
+            from datetime import date, timedelta
+            from pathlib import Path
+            from unittest.mock import AsyncMock, Mock
+            from telethon.tl.types import Channel, PeerChannel
+            from telethon.tl.types.chatlists import ChatlistInvite
+            import auto_senderNoPrem as s
+
+            account = s.ACCOUNTS[0]
+            assert s.GROUPS_DIR == s.BASE_DIR
+            assert s.FIRST_DAY_VIEW_ONLY
+            client = AsyncMock()
+            client.flood_sleep_threshold = 60
+            s.TelegramClient = Mock(return_value=client)
+            s.wait_for_cycle = AsyncMock(side_effect=asyncio.CancelledError)
+            s.join_first_day_groups = AsyncMock()
+            s.rest_with_keepalive = AsyncMock()
+            def result(first, last):
+                peers = [PeerChannel(i) for i in range(first, last)]
+                chats = [Channel(i, "group", None, None, access_hash=1) for i in range(first, last)]
+                if first == 1:
+                    return ChatlistInvite(None, peers, chats, [])
+                return s.ChatlistInviteAlready(2, peers, [PeerChannel(1)], chats, [])
+            client.side_effect = [result(1, 101), None, result(101, 130), None]
+            async def start():
+                try:
+                    await s.run_sending_cycles(account, client)
+                except asyncio.CancelledError:
+                    pass
+            async def run():
+                assert await s.connect_client(account) is client
+                assert s.TelegramClient.call_args.kwargs["proxy"][:3] == (s.socks.SOCKS5, "127.0.0.1", 1080)
+                await start()
+                assert s.wait_for_cycle.await_count == 1
+                requests = [c.args[0] for c in client.await_args_list]
+                assert [r.slug for r in requests] == ["first", "first", "second", "second"]
+                assert [len(r.peers) for r in requests if isinstance(r, s.JoinChatlistInviteRequest)] == [100, 29]
+                assert s.load_warmup_activity(account)["joins"] == 129
+                assert 10 <= s.rest_with_keepalive.await_args.args[2] <= 60
+                await start()
+                assert client.await_count == 4
+                account["session_name"] = "older"
+                Path(s.get_first_day_file(account)).write_text((date.today() - timedelta(days=1)).isoformat())
+                await start()
+                assert client.await_count == 4
+                s.join_first_day_groups.assert_not_awaited()
+                account["proxy"] = None
+                try:
+                    await s.connect_client(account)
+                except s.NoProxyError:
+                    pass
+                else:
+                    raise AssertionError("Expected proxy requirement")
+                s.TelegramClient.assert_called_once()
+            asyncio.run(run())
+        """, client="daiPoparit")
+
+    def test_daipoparit_unavailable_folder_does_not_block_second_link(self):
+        self.prepare_daipoparit_folders()
+        self.run_case("""
+            import asyncio
+            from datetime import date
+            from unittest.mock import AsyncMock
+            import auto_senderNoPrem as s
+
+            account = s.ACCOUNTS[0]
+            client = AsyncMock(side_effect=[
+                s.InviteHashExpiredError(None),
+                s.ChatlistInviteAlready(2, [], [], [], []),
+            ])
+            client.flood_sleep_threshold = 60
+            asyncio.run(s.join_first_day_folders(client, account, date.today()))
+            assert [c.args[0].slug for c in client.await_args_list] == ["first", "second"]
+            assert all(isinstance(c.args[0], s.CheckChatlistInviteRequest) for c in client.await_args_list)
+            assert s.load_warmup_activity(account)["joins"] == 0
+        """, client="daiPoparit")
+
+    def test_daipoparit_folder_restart_and_flood_wait(self):
+        self.prepare_daipoparit_folders()
+        self.run_case("""
+            import asyncio
+            from datetime import date
+            from pathlib import Path
+            from unittest.mock import AsyncMock
+            import auto_senderNoPrem as s
+            account = s.ACCOUNTS[0]
+            client = AsyncMock()
+            client.flood_sleep_threshold = 60
+            s.join_folder = AsyncMock(side_effect=[100, s.FloodWaitError(None, capture=900), 29])
+            s.rest_with_keepalive = AsyncMock(side_effect=[None, asyncio.CancelledError])
+            async def run():
+                try:
+                    await s.join_first_day_folders(client, account, date.today())
+                except asyncio.CancelledError:
+                    pass
+                assert Path(s.join_wait_file(account)).exists()
+                assert 1020 <= s.rest_with_keepalive.await_args.args[2] <= 1080
+                s.rest_with_keepalive = AsyncMock()
+                await s.join_first_day_folders(client, account, date.today())
+                assert 1000 < s.rest_with_keepalive.await_args.args[2] <= 1080
+                assert [c.args[2] for c in s.join_folder.await_args_list] == ["first", "second", "second"]
+                assert client.flood_sleep_threshold == 60
+                assert not Path(s.join_wait_file(account)).exists()
+            asyncio.run(run())
+        """, client="daiPoparit")
+
     def test_daipoparit_night_join_before_send_window(self):
         self.run_case("""
             import asyncio

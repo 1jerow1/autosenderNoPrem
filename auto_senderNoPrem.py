@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import hashlib
 import random
 import os
 import re
@@ -138,9 +139,11 @@ if CLIENT_NAME:
 
 LOG_FILE = os.path.join(BASE_DIR, "log_forwarder.txt")
 # Keep the entire folder configuration together, even if a file is missing.
+FOLDER_INVITE_LINKS_FILE = os.path.join(BASE_DIR, "folder_invite_links.txt")
 GROUPS_DIR = PROJECT_DIR
-if CLIENT_NAME and any(os.path.isfile(os.path.join(BASE_DIR, name))
-                       for name in ("groups.txt", "groups_joined.txt", "folder_invite_link.txt")):
+if CLIENT_NAME and ((CLIENT_NAME == "daiPoparit" and os.path.isfile(FOLDER_INVITE_LINKS_FILE))
+                    or any(os.path.isfile(os.path.join(BASE_DIR, name))
+                           for name in ("groups.txt", "groups_joined.txt", "folder_invite_link.txt"))):
     GROUPS_DIR = BASE_DIR
 GROUPS_FILE = os.path.join(GROUPS_DIR, "groups.txt")  # источник для make_folder_link.py
 SESSIONS_FILE = os.path.join(BASE_DIR, "sessions.txt")
@@ -883,10 +886,10 @@ def load_warmup_activity(account):
     return {"date": today, "joins": 0, "sends": 0}
 
 
-def bump_warmup_activity(account, field):
-    """Увеличивает сегодняшний счётчик (joins/sends) на 1 и сохраняет. Возвращает новое значение."""
+def bump_warmup_activity(account, field, count=1):
+    """Увеличивает сегодняшний счётчик (joins/sends) и сохраняет его. Возвращает новое значение."""
     data = load_warmup_activity(account)
-    data[field] = data.get(field, 0) + 1
+    data[field] = data.get(field, 0) + count
     atomic_write_json(get_warmup_activity_file(account), data)
     return data[field]
 
@@ -992,12 +995,12 @@ async def wait_between_joins(client, account, seconds):
     os.remove(path)
 
 
-async def join_without_auto_sleep(client, group):
+async def run_first_day_join(client, account, request, description):
     # Обрабатываем и короткие FloodWait, которые Telethon обычно ждёт сам.
     previous = client.flood_sleep_threshold
     try:
         client.flood_sleep_threshold = 0
-        await _do_join(client, group)
+        return await run_with_timeout(client, account, request, description)
     finally:
         client.flood_sleep_threshold = previous
 
@@ -1019,17 +1022,23 @@ def is_group_join_error(exc):
     return isinstance(exc, TypeError) and str(exc).endswith(" to any kind of InputChannel.")
 
 
-async def join_first_day_groups(client, account, first_day):
-    """Однократный проход по публичным группам daiPoparit без ссылки-папки."""
+async def resume_join_wait(client, account):
     path = join_wait_file(account)
     if os.path.exists(path):
         until = read_json_file(path, None)
         if until is None:
-            return
+            return False
         remaining = until - datetime.now().timestamp()
         if remaining > 0:
             await rest_with_keepalive(client, account, remaining)
         os.remove(path)
+    return True
+
+
+async def join_first_day_groups(client, account, first_day):
+    """Однократный проход по публичным группам daiPoparit без ссылки-папки."""
+    if not await resume_join_wait(client, account):
+        return
     if not is_lurk_only_day(first_day):
         return
     allowed = {g.rstrip("/").rsplit("/", 1)[-1].lower().lstrip("@")
@@ -1054,8 +1063,7 @@ async def join_first_day_groups(client, account, first_day):
             if not is_lurk_only_day(first_day):
                 return
             try:
-                await run_with_timeout(client, account, join_without_auto_sleep(client, name),
-                                       "вступление в группу")
+                await run_first_day_join(client, account, _do_join(client, name), "вступление в группу")
                 log(account, "info", f"Вступление в @{name} выполнено")
                 break
             except FloodWaitError as exc:
@@ -1074,58 +1082,91 @@ async def join_first_day_groups(client, account, first_day):
                 return
 
 
-async def bulk_join_via_folder_link(client, account):
-    """
-    Если рядом со скриптом есть folder_invite_link.txt (см. make_folder_link.py)
-    — вступает разом во все ещё не пройденные группы из этой ссылки одним
-    вызовом, вместо медленного набора по одной группе за раз. Лучше всего
-    подходит для новых аккаунтов: вместо часов ожидания FloodWait на каждой
-    группе они получают почти весь список за секунды.
-
-    Лимита на вступление тут нет — вступает во все ещё не пройденные группы
-    из ссылки за один раз, независимо от того, сколько подписок уже было
-    сегодня. Это основной способ вступления в группы —
-    groups.txt тут не участвует вообще (он нужен только make_folder_link.py,
-    чтобы собрать саму ссылку).
-    """
-    if not os.path.exists(FOLDER_INVITE_LINK_FILE):
-        return
-
-    link = open(FOLDER_INVITE_LINK_FILE, "r", encoding="utf-8").read().strip()
-    if not link:
-        return
-
-    slug = extract_folder_slug(link)
-
-    try:
-        result = await client(CheckChatlistInviteRequest(slug))
-    except FloodWaitError as e:
-        log(account, "warning", f"⏳ FloodWait при проверке ссылки-папки ({e.seconds} сек) — пропускаем в этот раз")
-        return
-    except RPCError as e:
-        log(account, "warning", f"⚠ Не удалось проверить ссылку-папку: {e.__class__.__name__}: {e}")
-        return
-
+async def join_folder(client, account, slug, first_day=None):
+    """Проверяет состав папки перед каждым запросом на вступление."""
+    result = await client(CheckChatlistInviteRequest(slug))
     missing = result.missing_peers if isinstance(result, ChatlistInviteAlready) else result.peers
-    if not missing:
-        return
+    peers = chatlist_peers_to_input(missing, result.chats, result.users)
+    if len(peers) != len(missing):
+        raise ValueError("Не удалось определить все чаты папки")
+    if not peers:
+        return 0
+    if first_day is not None and not is_lurk_only_day(first_day):
+        return None
+    await client(JoinChatlistInviteRequest(slug, peers=peers))
+    bump_warmup_activity(account, "joins", len(peers))
+    return len(peers)
 
-    input_peers = chatlist_peers_to_input(missing, result.chats, result.users)
-    if not input_peers:
-        return
 
+async def bulk_join_via_folder_link(client, account):
+    """Однократное вступление по обычной ссылке профиля."""
+    links = load_groups(FOLDER_INVITE_LINK_FILE)
+    if not links:
+        return
     try:
-        await client(JoinChatlistInviteRequest(slug, peers=input_peers))
-    except FloodWaitError as e:
-        log(account, "warning", f"⏳ FloodWait при массовом вступлении по ссылке-папке ({e.seconds} сек)")
+        count = await join_folder(client, account, extract_folder_slug(links[0]))
+        if count:
+            log(account, "info", f"Вступили в {count} чатов по ссылке на папку")
+    except (UnauthorizedError, AuthKeyError):
+        raise
+    except FloodWaitError as exc:
+        log(account, "warning", f"FloodWait при вступлении по ссылке на папку ({exc.seconds} с)")
+    except (RPCError, ValueError) as exc:
+        log(account, "warning", f"Не удалось обработать ссылку на папку – {exc}")
+
+
+async def join_first_day_folders(client, account, first_day):
+    """Обе папки daiPoparit через уже подключённый клиент с прокси аккаунта."""
+    if not build_proxy(account):
+        log(account, "error", "Вступления отменены – у аккаунта нет прокси")
         return
-    except RPCError as e:
-        log(account, "warning", f"⚠ Не удалось вступить по ссылке-папке: {e.__class__.__name__}: {e}")
+    if not await resume_join_wait(client, account) or not is_lurk_only_day(first_day):
         return
 
-    for _ in input_peers:
-        bump_warmup_activity(account, "joins")
-    log(account, "info", f"📂 Массово вступили в {len(input_peers)} групп(ы) по ссылке-папке")
+    links = load_groups(FOLDER_INVITE_LINKS_FILE)
+    if not links:
+        log(account, "warning", "Файл folder_invite_links.txt пуст")
+        return
+    progress = os.path.join(get_account_state_dir(account), "joined_folders.json")
+    completed = set(read_json_file(progress, []))
+    for index, link in enumerate(links, 1):
+        label = f"Папка {index}/{len(links)}"
+        if not re.fullmatch(r"(?:https?://)?t[.]me/addlist/[A-Za-z0-9_-]+", link, re.I):
+            log(account, "warning", f"{label} – некорректная ссылка, пропускаем")
+            continue
+        slug = extract_folder_slug(link)
+        key = hashlib.sha256(slug.encode()).hexdigest()
+        if key in completed:
+            continue
+        while is_lurk_only_day(first_day):
+            try:
+                count = await run_first_day_join(
+                    client, account, join_folder(client, account, slug, first_day), label,
+                )
+            except (UnauthorizedError, AuthKeyError):
+                raise
+            except FloodWaitError as exc:
+                delay = exc.seconds + random.randint(120, 180)
+                log(account, "warning", f"{label} – FloodWait {exc.seconds} с, пауза {delay} с")
+                await wait_between_joins(client, account, delay)
+                continue
+            except (InviteHashExpiredError, InviteHashInvalidError) as exc:
+                log(account, "warning", f"{label} – ссылка недоступна ({type(exc).__name__})")
+                break
+            except (RPCError, ValueError, OSError) as exc:
+                log(account, "warning", f"{label} – вступления остановлены ({type(exc).__name__})")
+                return
+
+            if count is None:
+                return
+            completed.add(key)
+            atomic_write_json(progress, sorted(completed))
+            log(account, "info", f"{label} – новых чатов {count}")
+            if count and index < len(links):
+                delay = random.randint(10, 60)
+                log(account, "info", f"Пауза перед следующей папкой – {delay} с")
+                await wait_between_joins(client, account, delay)
+            break
 
 
 # def load_bad_chats(account):
@@ -2499,34 +2540,33 @@ async def run_connected_account(account, client):
 
 
 async def run_sending_cycles(account, client):
-    # Только прямые вступления daiPoparit могут начаться до окна рассылки.
-    direct_profile = (CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
-                      and not load_groups(FOLDER_INVITE_LINK_FILE))
-    first_day = get_account_first_day(account) if direct_profile else None
-    direct_join = direct_profile and (is_lurk_only_day(first_day)
-                                      or os.path.exists(join_wait_file(account)))
+    # Для daiPoparit окно рассылки не ограничивает вступления в первый день.
+    local_profile = CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
+    use_folders = local_profile and os.path.isfile(FOLDER_INVITE_LINKS_FILE)
     try:
-        if not direct_join:
-            await wait_for_cycle(client, account)
-
-        # Вступление по ссылке-папке остаётся однократным.
-        is_first_run = not direct_profile and not os.path.exists(get_first_day_file(account))
-        if not direct_profile:
+        if local_profile and (use_folders or not load_groups(FOLDER_INVITE_LINK_FILE)):
             first_day = get_account_first_day(account)
-        if is_first_run or direct_join:
-            try:
-                if direct_join:
-                    await join_first_day_groups(client, account, first_day)
+            if is_lurk_only_day(first_day) or os.path.exists(join_wait_file(account)):
+                if use_folders:
+                    await join_first_day_folders(client, account, first_day)
                 else:
+                    try:
+                        await join_first_day_groups(client, account, first_day)
+                    except asyncio.TimeoutError:
+                        pass
+            await wait_for_cycle(client, account)
+        else:
+            await wait_for_cycle(client, account)
+            is_first_run = not os.path.exists(get_first_day_file(account))
+            first_day = get_account_first_day(account)
+            if is_first_run:
+                try:
                     await run_with_timeout(
                         client, account, bulk_join_via_folder_link(client, account),
                         "массовое вступление по ссылке-папке",
                     )
-            except asyncio.TimeoutError:
-                pass
-
-        if direct_join:
-            await wait_for_cycle(client, account)
+                except asyncio.TimeoutError:
+                    pass
     except (UnauthorizedError, AuthKeyError) as e:
         await stop_account(client, account, e)
         return
