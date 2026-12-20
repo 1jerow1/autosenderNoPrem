@@ -637,13 +637,31 @@ class SessionLockTests(unittest.TestCase):
             s.rest_with_keepalive = AsyncMock()
             s._do_join = AsyncMock()
             account = s.ACCOUNTS[0]
+            from types import SimpleNamespace
+            client = SimpleNamespace(flood_sleep_threshold=60)
             async def run():
-                await s.join_first_day_groups(None, account, date.today())
+                await s.join_first_day_groups(client, account, date.today())
             asyncio.run(run())
-            assert [c.args[1] for c in s._do_join.await_args_list] == ["group1", "group2", "group3"]
-            assert [c.args[2] for c in s.rest_with_keepalive.await_args_list] == [300, 300]
+            expected = ["group" + str(i) for i in range(1, 6)]
+            assert [c.args[1] for c in s._do_join.await_args_list] == expected
+            assert [c.args[2] for c in s.rest_with_keepalive.await_args_list] == [300] * 4
+            s.rest_with_keepalive.reset_mock()
+            s._do_join = AsyncMock(side_effect=[s.FloodWaitError(None, capture=900)] + [None]*5)
+            asyncio.run(run())
+            assert [c.args[1] for c in s._do_join.await_args_list] == ["group1"] + expected
+            waits = [c.args[2] for c in s.rest_with_keepalive.await_args_list]
+            assert 1020 <= waits[0] <= 1080 and waits[1:] == [300]*4, waits
+            assert client.flood_sleep_threshold == 60
             s._do_join = AsyncMock(side_effect=s.FloodWaitError(None, capture=900))
+            s.rest_with_keepalive = AsyncMock(side_effect=asyncio.CancelledError)
+            try:
+                asyncio.run(run())
+            except asyncio.CancelledError:
+                pass
+            s.rest_with_keepalive = AsyncMock()
+            s._do_join = AsyncMock(side_effect=ValueError("invalid"))
             asyncio.run(run())
+            assert 1000 < s.rest_with_keepalive.await_args.args[2] <= 1080
             assert s._do_join.await_count == 1
         """)
 

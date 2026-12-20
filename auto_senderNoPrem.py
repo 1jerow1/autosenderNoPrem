@@ -266,7 +266,6 @@ WARMUP_MULTIPLIERS = [3.0, 2.0, 1.5]  # множитель паузы для д�
 # аккаунт набирает обороты постепенно, а не спамит на полную мощность с
 # первого дня. После конца списка — лимита нет.
 #
-FIRST_DAY_JOIN_LIMIT = 3
 FIRST_DAY_JOIN_INTERVAL = 300
 WARMUP_SEND_LIMITS = [150, 300, 500, 800]
 
@@ -983,8 +982,40 @@ def chatlist_peers_to_input(peers, chats, users):
     return result
 
 
+def join_wait_file(account):
+    return os.path.join(get_account_state_dir(account), "join_wait.json")
+
+
+async def wait_between_joins(client, account, seconds):
+    path = join_wait_file(account)
+    atomic_write_json(path, datetime.now().timestamp() + seconds)
+    await rest_with_keepalive(client, account, seconds)
+    os.remove(path)
+
+
+async def join_without_auto_sleep(client, group):
+    # Обрабатываем и короткие FloodWait, которые Telethon обычно ждёт сам.
+    previous = client.flood_sleep_threshold
+    try:
+        client.flood_sleep_threshold = 0
+        await _do_join(client, group)
+    finally:
+        client.flood_sleep_threshold = previous
+
+
 async def join_first_day_groups(client, account, first_day):
     """Однократный проход по публичным группам daiPoparit без ссылки-папки."""
+    path = join_wait_file(account)
+    if os.path.exists(path):
+        until = read_json_file(path, None)
+        if until is None:
+            return
+        remaining = until - datetime.now().timestamp()
+        if remaining > 0:
+            await rest_with_keepalive(client, account, remaining)
+        os.remove(path)
+    if not is_lurk_only_day(first_day):
+        return
     allowed = {g.rstrip("/").rsplit("/", 1)[-1].lower().lstrip("@")
                for g in load_groups(FOLDER_GROUPS_FILE)}
     targets = {}
@@ -998,19 +1029,26 @@ async def join_first_day_groups(client, account, first_day):
                                     "проверка членства в группах")
     for group in joined:
         targets.pop(group.rsplit("/", 1)[-1].lower(), None)
-    for index, name in enumerate(list(targets)[:FIRST_DAY_JOIN_LIMIT]):
+    for index, name in enumerate(targets):
         if index:
-            await rest_with_keepalive(client, account, FIRST_DAY_JOIN_INTERVAL)
-        if not is_lurk_only_day(first_day):
-            break
-        try:
-            await run_with_timeout(client, account, _do_join(client, name), "вступление в группу")
-            log(account, "info", f"Вступление в @{name} выполнено")
-        except (UnauthorizedError, AuthKeyError):
-            raise
-        except (RPCError, ValueError, OSError) as exc:
-            log(account, "warning", f"Вступления остановлены – {exc}")
-            break
+            await wait_between_joins(client, account, FIRST_DAY_JOIN_INTERVAL)
+        while True:
+            if not is_lurk_only_day(first_day):
+                return
+            try:
+                await run_with_timeout(client, account, join_without_auto_sleep(client, name),
+                                       "вступление в группу")
+                log(account, "info", f"Вступление в @{name} выполнено")
+                break
+            except FloodWaitError as exc:
+                delay = exc.seconds + random.randint(120, 180)
+                log(account, "warning", f"FloodWait {exc.seconds} с, пауза {delay} с перед повтором")
+                await wait_between_joins(client, account, delay)
+            except (UnauthorizedError, AuthKeyError):
+                raise
+            except (RPCError, ValueError, OSError) as exc:
+                log(account, "warning", f"Вступления остановлены – {exc}")
+                return
 
 
 async def bulk_join_via_folder_link(client, account):
@@ -2440,7 +2478,8 @@ async def run_connected_account(account, client):
 async def run_sending_cycles(account, client):
     # Только прямые вступления daiPoparit могут начаться до окна рассылки.
     direct_join = (CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
-                   and not os.path.exists(get_first_day_file(account))
+                   and (not os.path.exists(get_first_day_file(account))
+                        or os.path.exists(join_wait_file(account)))
                    and not load_groups(FOLDER_INVITE_LINK_FILE))
     try:
         if not direct_join:
@@ -2449,7 +2488,7 @@ async def run_sending_cycles(account, client):
         # Фиксируем первый запуск до запроса, чтобы рестарт не повторил вступления.
         is_first_run = not os.path.exists(get_first_day_file(account))
         first_day = get_account_first_day(account)
-        if is_first_run:
+        if is_first_run or direct_join:
             try:
                 if direct_join:
                     await join_first_day_groups(client, account, first_day)
