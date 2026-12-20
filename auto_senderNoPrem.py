@@ -266,8 +266,8 @@ WARMUP_MULTIPLIERS = [3.0, 2.0, 1.5]  # множитель паузы для д�
 # аккаунт набирает обороты постепенно, а не спамит на полную мощность с
 # первого дня. После конца списка — лимита нет.
 #
-# На вступление в группы лимита нет — оно происходит только через
-# ссылку-папку (bulk_join_via_folder_link), см. её докстринг.
+FIRST_DAY_JOIN_LIMIT = 3
+FIRST_DAY_JOIN_INTERVAL = 600
 WARMUP_SEND_LIMITS = [150, 300, 500, 800]
 
 
@@ -983,6 +983,36 @@ def chatlist_peers_to_input(peers, chats, users):
     return result
 
 
+async def join_first_day_groups(client, account, first_day):
+    """Однократный проход по публичным группам daiPoparit без ссылки-папки."""
+    allowed = {g.rstrip("/").rsplit("/", 1)[-1].lower().lstrip("@")
+               for g in load_groups(FOLDER_GROUPS_FILE)}
+    targets = {}
+    for group in load_groups(GROUPS_FILE):
+        match = re.fullmatch(r"(?:https?://t\.me/|@)?([a-z][a-z0-9_]{3,31})/?", group, re.I)
+        if match and match[1].lower() in allowed:
+            targets[match[1].lower()] = None
+    if not targets:
+        return
+    joined = await run_with_timeout(client, account, get_joined_groups(client, account),
+                                    "проверка членства в группах")
+    for group in joined:
+        targets.pop(group.rsplit("/", 1)[-1].lower(), None)
+    for index, name in enumerate(list(targets)[:FIRST_DAY_JOIN_LIMIT]):
+        if index:
+            await rest_with_keepalive(client, account, FIRST_DAY_JOIN_INTERVAL)
+        if not is_lurk_only_day(first_day):
+            break
+        try:
+            await run_with_timeout(client, account, _do_join(client, name), "вступление в группу")
+            log(account, "info", f"Вступление в @{name} выполнено")
+        except (UnauthorizedError, AuthKeyError):
+            raise
+        except (RPCError, ValueError, OSError) as exc:
+            log(account, "warning", f"Вступления остановлены – {exc}")
+            break
+
+
 async def bulk_join_via_folder_link(client, account):
     """
     Если рядом со скриптом есть folder_invite_link.txt (см. make_folder_link.py)
@@ -993,7 +1023,7 @@ async def bulk_join_via_folder_link(client, account):
 
     Лимита на вступление тут нет — вступает во все ещё не пройденные группы
     из ссылки за один раз, независимо от того, сколько подписок уже было
-    сегодня. Это единственный способ вступления в группы в этом скрипте —
+    сегодня. Это основной способ вступления в группы —
     groups.txt тут не участвует вообще (он нужен только make_folder_link.py,
     чтобы собрать саму ссылку).
     """
@@ -1074,7 +1104,7 @@ async def get_joined_groups(client, account):
     Список групп для отправки — группы/каналы, в которых сейчас состоит
     аккаунт; при ONLY_FOLDER_LINK_GROUPS — только те из них, что есть в
     текущей ссылке-папке (FOLDER_GROUPS_FILE), остальные просто молча
-    пропускаются (аккаунт из них не выходит). Вступление происходит только
+    пропускаются (аккаунт из них не выходит). Обычно вступление происходит
     через ссылку-папку (см. bulk_join_via_folder_link).
     """
     await ensure_connected(client, account)
@@ -2421,10 +2451,14 @@ async def run_sending_cycles(account, client):
 
     if is_first_run:
         try:
-            await run_with_timeout(
-                client, account, bulk_join_via_folder_link(client, account),
-                "массовое вступление по ссылке-папке",
-            )
+            if (CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
+                    and not load_groups(FOLDER_INVITE_LINK_FILE)):
+                await join_first_day_groups(client, account, first_day)
+            else:
+                await run_with_timeout(
+                    client, account, bulk_join_via_folder_link(client, account),
+                    "массовое вступление по ссылке-папке",
+                )
         except asyncio.TimeoutError:
             pass
         except (UnauthorizedError, AuthKeyError) as e:

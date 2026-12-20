@@ -603,6 +603,28 @@ class SessionLockTests(unittest.TestCase):
                 assert Path("sessions/test.session.lock").is_file()
         """)
 
+    def test_daipoparit_direct_join_limits(self):
+        self.run_case("""
+            import asyncio
+            from datetime import date
+            from unittest.mock import AsyncMock
+            import auto_senderNoPrem as s
+            s.CLIENT_NAME = "daiPoparit"
+            s.load_groups = lambda path: ["https://t.me/group" + str(i) for i in range(6)]
+            s.get_joined_groups = AsyncMock(return_value=["https://t.me/group0"])
+            s.rest_with_keepalive = AsyncMock()
+            s._do_join = AsyncMock()
+            account = s.ACCOUNTS[0]
+            async def run():
+                await s.join_first_day_groups(None, account, date.today())
+            asyncio.run(run())
+            assert [c.args[1] for c in s._do_join.await_args_list] == ["group1", "group2", "group3"]
+            assert s.rest_with_keepalive.await_count == 2
+            s._do_join = AsyncMock(side_effect=s.FloodWaitError(None, capture=900))
+            asyncio.run(run())
+            assert s._do_join.await_count == 1
+        """)
+
     def test_folder_invite_checked_only_on_first_start_even_if_it_times_out(self):
         self.run_case("""
             import asyncio
