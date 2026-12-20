@@ -198,6 +198,20 @@ class SessionLockTests(unittest.TestCase):
             (directory / "autoreply" / "default.txt").write_text(f"{text} reply", encoding="utf-8")
         return profile
 
+    def test_local_groups_never_use_shared_invite_or_targets(self):
+        profile = self.prepare_second_client()
+        (profile / "groups.txt").touch()
+        self.run_case("""
+            from pathlib import Path
+            import auto_senderNoPrem as sender
+
+            profile = Path.cwd() / 'clients' / 'client2'
+            assert Path(sender.GROUPS_FILE) == profile / 'groups.txt'
+            assert Path(sender.FOLDER_GROUPS_FILE) == profile / 'groups_joined.txt'
+            assert Path(sender.FOLDER_INVITE_LINK_FILE) == profile / 'folder_invite_link.txt'
+            assert sender.load_groups(sender.FOLDER_GROUPS_FILE) == []
+        """, client="client2")
+
     def test_clients_keep_messages_accounts_and_reports_separate_with_shared_groups(self):
         profile = self.prepare_second_client()
         (profile / "sessions" / "another.session").touch()

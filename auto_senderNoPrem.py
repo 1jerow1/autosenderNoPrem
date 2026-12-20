@@ -137,7 +137,12 @@ if CLIENT_NAME:
         raise SystemExit(f"Профиль {CLIENT_NAME}, {os.path.join(BASE_DIR, 'settings.json')}\n{e}")
 
 LOG_FILE = os.path.join(BASE_DIR, "log_forwarder.txt")
-GROUPS_FILE = os.path.join(PROJECT_DIR, "groups.txt")  # источник для make_folder_link.py
+# Keep the entire folder configuration together, even if a file is missing.
+GROUPS_DIR = PROJECT_DIR
+if CLIENT_NAME and any(os.path.isfile(os.path.join(BASE_DIR, name))
+                       for name in ("groups.txt", "groups_joined.txt", "folder_invite_link.txt")):
+    GROUPS_DIR = BASE_DIR
+GROUPS_FILE = os.path.join(GROUPS_DIR, "groups.txt")  # источник для make_folder_link.py
 SESSIONS_FILE = os.path.join(BASE_DIR, "sessions.txt")
 PROXIES_FILE = os.path.join(PROJECT_DIR, "proxies.txt")
 PROXY_BINDINGS_FILE = os.path.join(PROJECT_DIR, "proxy_bindings.json")
@@ -948,7 +953,7 @@ async def _do_join(client, group):
         await client(JoinChannelRequest(group))
 
 
-FOLDER_INVITE_LINK_FILE = os.path.join(PROJECT_DIR, "folder_invite_link.txt")
+FOLDER_INVITE_LINK_FILE = os.path.join(GROUPS_DIR, "folder_invite_link.txt")
 
 
 def extract_folder_slug(link):
@@ -1061,7 +1066,7 @@ def in_allowed_time():
 # make_folder_link.py — это ровно те группы, что попали в ссылку. False —
 # слать во все группы, где состоит аккаунт.
 ONLY_FOLDER_LINK_GROUPS = True
-FOLDER_GROUPS_FILE = os.path.join(PROJECT_DIR, "groups_joined.txt")
+FOLDER_GROUPS_FILE = os.path.join(GROUPS_DIR, "groups_joined.txt")
 
 
 async def get_joined_groups(client, account):
