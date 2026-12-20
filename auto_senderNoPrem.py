@@ -1028,7 +1028,11 @@ async def join_first_day_groups(client, account, first_day):
                                     "проверка членства в группах")
     for group in joined:
         targets.pop(group.rsplit("/", 1)[-1].lower(), None)
-    for name in targets:
+    for index, name in enumerate(targets):
+        if index:
+            delay = random.randint(10, 60)
+            log(account, "info", f"Пауза перед следующим вступлением: {delay} с")
+            await wait_between_joins(client, account, delay)
         while True:
             if not is_lurk_only_day(first_day):
                 return
