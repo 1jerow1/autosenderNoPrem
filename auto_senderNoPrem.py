@@ -2477,17 +2477,19 @@ async def run_connected_account(account, client):
 
 async def run_sending_cycles(account, client):
     # Только прямые вступления daiPoparit могут начаться до окна рассылки.
-    direct_join = (CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
-                   and (not os.path.exists(get_first_day_file(account))
-                        or os.path.exists(join_wait_file(account)))
-                   and not load_groups(FOLDER_INVITE_LINK_FILE))
+    direct_profile = (CLIENT_NAME == "daiPoparit" and GROUPS_DIR == BASE_DIR
+                      and not load_groups(FOLDER_INVITE_LINK_FILE))
+    first_day = get_account_first_day(account) if direct_profile else None
+    direct_join = direct_profile and (is_lurk_only_day(first_day)
+                                      or os.path.exists(join_wait_file(account)))
     try:
         if not direct_join:
             await wait_for_cycle(client, account)
 
-        # Фиксируем первый запуск до запроса, чтобы рестарт не повторил вступления.
-        is_first_run = not os.path.exists(get_first_day_file(account))
-        first_day = get_account_first_day(account)
+        # Вступление по ссылке-папке остаётся однократным.
+        is_first_run = not direct_profile and not os.path.exists(get_first_day_file(account))
+        if not direct_profile:
+            first_day = get_account_first_day(account)
         if is_first_run or direct_join:
             try:
                 if direct_join:

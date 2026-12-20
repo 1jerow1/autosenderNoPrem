@@ -617,12 +617,24 @@ class SessionLockTests(unittest.TestCase):
                 raise asyncio.CancelledError
             s.join_first_day_groups = join
             s.wait_for_cycle = wait
-            for _ in range(2):
+            from pathlib import Path
+            from datetime import date, timedelta
+            account = s.ACCOUNTS[0]
+            def start():
                 try:
-                    asyncio.run(s.run_sending_cycles(s.ACCOUNTS[0], None))
+                    asyncio.run(s.run_sending_cycles(account, None))
                 except asyncio.CancelledError:
                     pass
-            assert events == ["join", "wait", "wait"], events
+            start()
+            assert not Path(s.join_wait_file(account)).exists()
+            start()
+            assert events == ["join", "wait", "join", "wait"], events
+            events.clear()
+            Path(s.get_first_day_file(account)).write_text(
+                (date.today() - timedelta(days=1)).isoformat()
+            )
+            start()
+            assert events == ["wait"], events
         """)
 
     def test_daipoparit_direct_join_limits(self):
