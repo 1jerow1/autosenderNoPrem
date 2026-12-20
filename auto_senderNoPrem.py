@@ -102,8 +102,8 @@ ENDING_PHRASES = [
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 CLIENTS_DIR = os.path.join(PROJECT_DIR, "clients")
-CLIENT_NAME = os.environ.get("AUTOSENDER_CLIENT", "").strip().lower()
-CLIENT_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+CLIENT_NAME = os.environ.get("AUTOSENDER_CLIENT", "").strip()
+CLIENT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
 if CLIENT_NAME and not CLIENT_NAME_PATTERN.fullmatch(CLIENT_NAME):
     raise SystemExit("AUTOSENDER_CLIENT: допустимы латинские буквы, цифры, дефис и подчёркивание")
 BASE_DIR = os.path.join(CLIENTS_DIR, CLIENT_NAME) if CLIENT_NAME else PROJECT_DIR
